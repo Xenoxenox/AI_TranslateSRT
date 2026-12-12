@@ -72,6 +72,13 @@ python transcribe_pro_v5_branch_04_branch_79.py --file video.mp4 --ffmpeg_path f
 - `config.json` 會保存介面填寫的 API Key 明文，已加入 `.gitignore`，切勿提交至版本庫或隨壓縮包分享。
 - 使用 PyInstaller（`pyinstaller AI_TranslateSRT.spec`）自行打包時，請確認未將 `config.json` 加入 `datas`。
 
+## 自動化發布（CI/CD）
+
+倉庫內建 GitHub Actions 工作流（`.github/workflows/release.yml`），在 `windows-latest` 自動執行前置檢查、PyInstaller 單檔打包、整合 FFmpeg 7.1、壓縮包敏感檔案審計與 SHA256 校驗：
+
+- **標籤自動發版**：推送 `v*` 標籤（例如 `git tag v3.0.0 && git push origin v3.0.0`）即自動建立對應 GitHub Release 並上傳 `Release_windows_<tag>.zip` 與 `.sha256`。
+- **手動觸發測試/發版**：於 GitHub Actions 頁面選擇 `Release Windows Executable` 點擊 `Run workflow`，可僅產出 Actions Artifact 供下載測試，或勾選 `publish_release` 直接發布。
+
 ## 開發備註
 
 - `project_old/` 為歷史版本歸檔，請勿修改。

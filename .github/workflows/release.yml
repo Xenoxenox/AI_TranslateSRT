@@ -1,0 +1,274 @@
+name: Release Windows Executable
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '發行版本號（例如 v3.0.0；標籤觸發時自動取 tag 名稱）'
+        required: false
+        default: 'v3.0.0'
+      publish_release:
+        description: '手動觸發時是否同步建立/更新 GitHub Release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Windows Onefile Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:REF_TYPE -eq 'tag') {
+            $version = $env:REF_NAME
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $version = $env:INPUT_VERSION.Trim()
+          } else {
+            $version = 'v3.0.0'
+          }
+
+          if ($version -notmatch '^[A-Za-z0-9._-]+$') {
+            throw "Invalid version format: $version"
+          }
+
+          $exeStem = "AI_TranslateSRT_$version"
+          $zipName = "Release_windows_$version.zip"
+          $shouldRelease = ($env:REF_TYPE -eq 'tag') -or (($env:EVENT_NAME -eq 'workflow_dispatch') -and ($env:INPUT_PUBLISH -eq 'true'))
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "exe_stem=$exeStem" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_release=$($shouldRelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          Write-Host "Resolved version=$version, exe=$exeStem.exe, zip=$zipName, should_release=$shouldRelease"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies and PyInstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pip install -r requirements.txt pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Pre-build syntax, CLI, prompt, and security checks
+        shell: python
+        run: |
+          import os
+          import py_compile
+          import subprocess
+          import sys
+
+          if os.path.exists("config.json"):
+              raise SystemExit("Security gate failed: config.json exists in repository workspace!")
+
+          for script in ("transcribe_pro_gui_v2_93.py", "transcribe_pro_v5_branch_04_branch_79.py"):
+              py_compile.compile(script, doraise=True)
+
+          help_res = subprocess.run(
+              [sys.executable, "transcribe_pro_v5_branch_04_branch_79.py", "--help"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          for flag in ("--output_dir", "--custom_base_url", "--multi_partial", "--segments_file"):
+              assert flag in help_res.stdout, f"Missing CLI flag: {flag}"
+
+          import transcribe_pro_gui_v2_93 as g
+          assert "ASMR日译中" in g.SCENE_PRESETS and "ASMR日文转写" in g.SCENE_PRESETS
+          for name, cfg in g.SCENE_PRESETS.items():
+              sub = cfg.get("sub_templates", {})
+              txt = cfg["template"].strip().format(
+                  language=cfg["language"],
+                  max_chars=cfg["max_chars"],
+                  fifth_priority=sub.get("fifth", g.FIFTH_PRIORITY_TEMPLATE),
+                  sixth_priority=g.SIXTH_PRIORITY_TEMPLATE.format(terms_list=" * Test = 測試"),
+                  seventh_priority=sub.get("seventh", g.SEVENTH_PRIORITY_TEMPLATE),
+                  final_instruction=sub.get("final_instruction", g.FINAL_INSTRUCTION_TEMPLATE).format(language=cfg["language"]),
+              )
+              assert "測試" in txt
+
+          with open("AI_TranslateSRT.spec", encoding="utf-8") as sf:
+              spec_src = sf.read()
+          assert "config.json" not in spec_src.split("Analysis(")[1], "config.json must not be bundled in Analysis!"
+          print("Pre-build verification passed.")
+
+      - name: Build single-file executable with PyInstaller
+        shell: pwsh
+        env:
+          AI_TRANSLATE_EXE_NAME: ${{ steps.meta.outputs.exe_stem }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pyinstaller --clean --noconfirm AI_TranslateSRT.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exePath = Join-Path 'dist' "$($env:AI_TRANSLATE_EXE_NAME).exe"
+          if (-not (Test-Path $exePath)) {
+            throw "Expected executable not found: $exePath"
+          }
+          $sizeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
+          Write-Host "Built $exePath ($sizeMB MB)"
+          if ($sizeMB -lt 10) {
+            throw "Executable unexpectedly small ($sizeMB MB), aborting."
+          }
+
+      - name: Download and verify FFmpeg 7.1 Windows x64 binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffmpegZip = Join-Path $env:RUNNER_TEMP 'ffmpeg_win64.zip'
+          $ffmpegExtract = Join-Path $env:RUNNER_TEMP 'ffmpeg_extract'
+          New-Item -ItemType Directory -Force -Path $ffmpegExtract | Out-Null
+
+          $primaryUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-7.1.zip'
+          $fallbackUrl = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+
+          Write-Host "Downloading FFmpeg from $primaryUrl ..."
+          curl.exe -fsSL --retry 3 -o $ffmpegZip $primaryUrl
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Primary FFmpeg mirror failed (exit $LASTEXITCODE), trying fallback $fallbackUrl ..."
+            curl.exe -fsSL --retry 3 -o $ffmpegZip $fallbackUrl
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to download FFmpeg from both primary and fallback mirrors."
+            }
+          }
+
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
+          $ffmpegExe = Get-ChildItem -Path $ffmpegExtract -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+          if (-not $ffmpegExe) {
+            throw 'ffmpeg.exe not found in downloaded archive!'
+          }
+
+          New-Item -ItemType Directory -Force -Path 'release_stage' | Out-Null
+          Copy-Item -Path $ffmpegExe.FullName -Destination 'release_stage\ffmpeg.exe' -Force
+          & '.\release_stage\ffmpeg.exe' -version | Select-Object -First 3
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Bundled ffmpeg.exe failed -version smoke check!'
+          }
+
+      - name: Assemble, audit, checksum, and generate release notes
+        shell: python
+        env:
+          EXE_STEM: ${{ steps.meta.outputs.exe_stem }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          import hashlib
+          import os
+          import shutil
+          import textwrap
+          import zipfile
+
+          exe_name = os.environ["EXE_STEM"] + ".exe"
+          zip_name = os.environ["ZIP_NAME"]
+          version = os.environ["VERSION"]
+
+          os.makedirs("release_stage", exist_ok=True)
+          shutil.copy2(os.path.join("dist", exe_name), os.path.join("release_stage", exe_name))
+
+          if os.path.exists(zip_name):
+              os.remove(zip_name)
+
+          with zipfile.ZipFile(zip_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for fname in sorted(os.listdir("release_stage")):
+                  fpath = os.path.join("release_stage", fname)
+                  if os.path.isfile(fpath):
+                      zf.write(fpath, arcname=fname)
+
+          with zipfile.ZipFile(zip_name, "r") as zf:
+              names = zf.namelist()
+              print("Archive contents:", names)
+              assert exe_name in names, f"Missing {exe_name} in zip"
+              assert "ffmpeg.exe" in names, "Missing ffmpeg.exe in zip"
+              forbidden = [n for n in names if "config.json" in n.lower() or n.endswith(".env") or n.endswith(".pyc")]
+              assert not forbidden, f"Forbidden file in release zip: {forbidden}"
+              for item in (exe_name, "ffmpeg.exe"):
+                  assert zf.getinfo(item).file_size > 10 * 1024 * 1024, f"{item} size unexpectedly small"
+
+          sha256 = hashlib.sha256()
+          with open(zip_name, "rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  sha256.update(chunk)
+          digest = sha256.hexdigest()
+
+          with open(f"{zip_name}.sha256", "w", encoding="ascii", newline="\n") as cf:
+              cf.write(f"{digest}  {zip_name}\n")
+          print(f"SHA256: {digest}  {zip_name}")
+
+          notes = f"""## AI_TranslateSRT {version}（Windows 發行版）
+
+          基於 [suyanali/AI_TranslateSRT](https://github.com/suyanali/AI_TranslateSRT) `v3.0` 升級並保留本分支全部增強特性：
+
+          - **多區段轉錄與時間範圍 Resume（v3.0）**：支援自由挑選多個時段轉錄合併（`_selected.srt`）與小段中斷恢復。
+          - **安全短檔名上傳（v3.0）**：官方 API 上傳自動建立 `up-000001.mp3` 短英文副本並於完成後清除。
+          - **自訂 Vertex AI 相容端點**：支援 `--custom_base_url` 與內聯音訊發送。
+          - **輸出與日誌分離**：支援自訂 `--output_dir`，執行日誌統一歸檔至 `logs/`。
+          - **ASMR 場景預設與日譯中假名守衛**：內建場景預設與語言下拉框，輸出殘留假名自動重試。
+          - **GUI 滾動與子程序退出優化**：外層 Canvas 滾動、內層文字框滾輪放行、`os._exit` 安全退出防卡死。
+
+          ### 使用方式
+
+          1. 下載 `{zip_name}` 並解壓。
+          2. 確認 `{exe_name}` 與 `ffmpeg.exe` **位於同一資料夾**（缺一不可）。
+          3. 雙擊 `{exe_name}` 啟動。
+          4. 首次啟動時在介面填入你自己的 Gemini API Key；關閉時程式會自動在同目錄生成 `config.json` 保存設定。
+
+          > 發行包**不含** `config.json`，請使用你自己的 API Key。
+          > SHA256 (`{zip_name}`): `{digest}`
+          """
+          with open("release_notes.md", "w", encoding="utf-8", newline="\n") as nf:
+              nf.write(textwrap.dedent(notes).strip() + "\n")
+          print("Release zip audit and release_notes.md generation succeeded.")
+
+      - name: Upload build artifact to GitHub Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: Release_windows_${{ steps.meta.outputs.version }}
+          path: |
+            ${{ steps.meta.outputs.zip_name }}
+            ${{ steps.meta.outputs.zip_name }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.version }}
+          name: AI_TranslateSRT ${{ steps.meta.outputs.version }} (Windows)
+          body_path: release_notes.md
+          generate_release_notes: true
+          files: |
+            ${{ steps.meta.outputs.zip_name }}
+            ${{ steps.meta.outputs.zip_name }}.sha256

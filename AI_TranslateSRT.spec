@@ -7,6 +7,7 @@
 #   - 入口為 GUI；後端 transcribe_pro_v5_branch_04_branch_79 以 import 方式被收集
 #   - multiprocessing 子程序依賴 freeze_support()（程式內已呼叫）
 
+import os
 from PyInstaller.utils.hooks import collect_all
 
 # google-genai / grpc / protobuf 動態載入，需完整收集資料與二進位
@@ -45,7 +46,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='AI_TranslateSRT_v3.0.0',
+    name=os.environ.get('AI_TRANSLATE_EXE_NAME') or 'AI_TranslateSRT_v3.0.0',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
