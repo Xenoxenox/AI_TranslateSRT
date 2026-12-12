@@ -16,11 +16,14 @@
 # 9. 【v2.88 UI 修正】: 保留切出音檔預設勾選、術語表可見標題＋2列、術語按鈕固定橫向置於 TreeView 下方。
 # 10.【v2.89 UI 修正】: 修正進階設定中術語按鈕被 Notebook 高度裁切的問題；按鈕列移入術語區外框下方並調整高度。
 # 13.【Fork 整合升級】: 整合外層 Canvas 滾動與內層文字框滾輪放行、自訂端點設定、輸出目錄設定、ASMR 場景預設與語言下拉選單、即時 [STATUS] 狀態同步及子程序 os._exit 安全退出。
+# 14.【模型列表自動獲取】: 輸入 API Key（或切換自訂端點）後背景防抖拉取上游可用模型清單供下拉選用，並支援手動刷新。
+# 15.【設定即時保存與中止任務】: 修改輸出目錄等設定或啟動任務時自動原子寫入 config.json 防止強退遺失；新增「中止任務」按鈕支援強制終止後端程序樹與隔離日誌佇列。
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox, simpledialog
 from tkinter import font as tkfont
 import os
 import sys
+import subprocess
 import threading
 import queue
 import json
@@ -164,6 +167,7 @@ CORE_SCRIPT_NAME = "transcribe_pro_v5_branch_04_branch_79.py"
 CONFIG_FILE = os.path.join(APP_PATH, "config.json")
 GENDER_OPTIONS = ["未指定", "男", "女"]
 LANGUAGE_PRESETS = ["繁體中文", "简体中文", "日本語", "English"]
+DEFAULT_MODEL_OPTIONS = ["models/gemini-2.5-pro", "models/gemini-2.5-flash"]
 
 # --- 模板 ---
 DEFAULT_PROMPT_TEMPLATE = '''
@@ -513,6 +517,13 @@ class TranscriptionApp:
         self.is_multi_task = False
         self.last_exit_code = None
         self.full_file_path = ""
+        self._model_fetch_after_id = None
+        self._model_fetch_seq = 0
+        self._last_fetched_models_key = None
+        self._save_config_after_id = None
+        self._loading_settings = False
+        self._task_seq = 0
+        self._aborted_task_ids = set()
         self._setup_styles_and_fonts()
         self._create_widgets()
         self._bind_settings_changes()
@@ -528,6 +539,7 @@ class TranscriptionApp:
         style.configure("TNotebook.Tab", font=(self.preferred_font, 10, 'bold'))
         style.configure("TCheckbutton", font=(self.preferred_font, 10))
         style.configure("Toggle.TButton", padding=2, relief="flat", font=(self.preferred_font, 8))
+        style.configure("Stop.TButton", padding=6, relief="flat", foreground="#b00020", font=(self.preferred_font, 10, "bold"))
 
     def _check_dependencies(self):
         self.ffmpeg_path = get_ffmpeg_path()
@@ -622,8 +634,10 @@ class TranscriptionApp:
 
         # 鼠標滾輪（Windows / macOS：<MouseWheel>；Linux：Button-4/5）
         def _on_mousewheel(event):
-            # 鼠標懸停在內層可滾動文字框上時，放行給該組件自身處理，避免外層 Canvas 劫持滾輪
-            if isinstance(event.widget, tk.Text):
+            # 鼠標懸停在內層可滾動文字框或 Combobox 下拉清單時，放行給組件自身處理
+            if isinstance(event.widget, (tk.Text, tk.Listbox)) or (
+                isinstance(event.widget, str) and ".popdown." in event.widget
+            ):
                 return
             if event.num == 4:
                 self._main_canvas.yview_scroll(-1, "units")
@@ -672,10 +686,16 @@ class TranscriptionApp:
         ttk.Label(params_frame, text="API Key:").grid(row=0, column=0, sticky="w", padx=5, pady=2)
         self.api_key_entry = ttk.Entry(params_frame, textvariable=self.api_key_var)
         self.api_key_entry.grid(row=0, column=1, columnspan=2, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.api_key_entry, "可直接輸入 Gemini API 金鑰，或使用環境變數 GEMINI_API_KEY 或 GOOGLE_API_KEY")
+        CreateToolTip(self.api_key_entry, "可直接輸入 Gemini API 金鑰，或使用環境變數 GEMINI_API_KEY 或 GOOGLE_API_KEY。\n輸入後將自動從上游獲取可用模型列表。")
         ttk.Label(params_frame, text="模型名稱:").grid(row=0, column=3, sticky="w", padx=5, pady=2)
-        self.model_name_entry = ttk.Entry(params_frame, textvariable=self.model_name_var)
-        self.model_name_entry.grid(row=0, column=4, columnspan=2, sticky="ew", padx=5, pady=2)
+        model_frame = ttk.Frame(params_frame)
+        model_frame.grid(row=0, column=4, columnspan=2, sticky="ew", padx=5, pady=2)
+        self.model_name_entry = ttk.Combobox(model_frame, textvariable=self.model_name_var, values=DEFAULT_MODEL_OPTIONS)
+        self.model_name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.refresh_models_button = ttk.Button(model_frame, text="刷新", width=5, command=lambda: self._trigger_fetch_models(manual=True))
+        self.refresh_models_button.pack(side=tk.RIGHT, padx=(4, 0))
+        CreateToolTip(self.model_name_entry, "輸入 API Key 後會自動從上游拉取可用模型供選用，也可手動輸入模型名稱。")
+        CreateToolTip(self.refresh_models_button, "立即從上游重新獲取可用模型列表")
 
         self.custom_endpoint_check = ttk.Checkbutton(params_frame, text="使用自訂端點", variable=self.use_custom_endpoint_var, command=self._on_custom_endpoint_toggle)
         self.custom_endpoint_check.grid(row=1, column=0, sticky="w", padx=5, pady=2)
@@ -904,6 +924,9 @@ class TranscriptionApp:
         self.merge_button = ttk.Button(action_frame, text="僅重新合併SRT", command=self._check_and_start_merge)
         self.merge_button.pack(side=tk.LEFT, padx=5)
         CreateToolTip(self.merge_button, "不呼叫 API，只依照目前區段清單，把對應的 absolute SRT 重合成 selected SRT。")
+        self.stop_button = ttk.Button(action_frame, text="中止任務", command=self._stop_transcription, style="Stop.TButton", state=tk.DISABLED)
+        self.stop_button.pack(side=tk.LEFT, padx=5)
+        CreateToolTip(self.stop_button, "強制停止目前執行中的轉錄、上傳或重試等待（已完成的分段會保留於暫存資料夾）。")
         self.status_var = tk.StringVar(value="狀態: 準備就緒")
         self.status_label = ttk.Label(action_frame, textvariable=self.status_var)
         self.status_label.pack(side=tk.LEFT, padx=10, fill=tk.X, expand=True)
@@ -937,9 +960,14 @@ class TranscriptionApp:
             self._set_default_full_segment_from_file()
 
     def _select_output_dir(self):
-        d = filedialog.askdirectory(title="選擇 SRT 與報告輸出目錄")
+        initial = self.output_dir_var.get().strip()
+        kwargs = {"title": "選擇 SRT 與報告輸出目錄"}
+        if initial and os.path.isdir(initial):
+            kwargs["initialdir"] = initial
+        d = filedialog.askdirectory(**kwargs)
         if d:
             self.output_dir_var.set(os.path.normpath(d))
+            self._save_config_file(silent=True)
 
     def _set_default_full_segment_from_file(self):
         """選檔後自動把整部影片加入區段清單，整部轉錄與局部轉錄共用同一流程。"""
@@ -968,7 +996,7 @@ class TranscriptionApp:
             self.browse_button, self.language_entry, self.max_chars_entry, 
             self.scene_preset_combo, self.restore_default_button,
             self.add_term_button, self.edit_term_button, self.remove_term_button, 
-            self.api_key_entry, self.model_name_entry, self.chunk_duration_entry, 
+            self.api_key_entry, self.model_name_entry, self.refresh_models_button, self.chunk_duration_entry,
             self.temp_dir_entry, self.output_dir_entry, self.output_dir_button,
             self.correction_threshold_entry, self.overlap_tolerance_entry,
             self.truncation_threshold_entry, self.workers_entry, self.rpm_entry, 
@@ -999,9 +1027,17 @@ class TranscriptionApp:
                 self.scene_preset_combo.configure(state="readonly")
             except (tk.TclError, AttributeError):
                 pass
+            try:
+                self.stop_button.configure(state=tk.DISABLED, text="中止任務")
+            except (tk.TclError, AttributeError):
+                pass
         else:
             try:
                 self.base_url_entry.configure(state=tk.DISABLED)
+            except (tk.TclError, AttributeError):
+                pass
+            try:
+                self.stop_button.configure(state=tk.NORMAL, text="中止任務")
             except (tk.TclError, AttributeError):
                 pass
         
@@ -1019,8 +1055,12 @@ class TranscriptionApp:
             self.terms_tree.bind("<Command-v>", self._handle_paste_terms)
             
     def _set_settings_changed(self, *args):
-        if not self.settings_changed: self.log("偵測到設定變更，將在關閉時自動儲存至 config.json")
+        if self._loading_settings:
+            return
+        if not self.settings_changed:
+            self.log("偵測到設定變更，將自動同步保存至 config.json")
         self.settings_changed = True
+        self._schedule_save_config()
         
         # --- NEW: 當主設定變更時，同步更新工具箱的預設值 ---
         # 使用 try-except 以防止在 widget 尚未建立時出錯
@@ -1031,10 +1071,140 @@ class TranscriptionApp:
             pass
         # --- END NEW ---
 
+    def _schedule_save_config(self, delay_ms=400):
+        if self.is_closing or self._loading_settings:
+            return
+        if self._save_config_after_id is not None:
+            try:
+                self.master.after_cancel(self._save_config_after_id)
+            except Exception:
+                pass
+            self._save_config_after_id = None
+        self._save_config_after_id = self.master.after(delay_ms, lambda: self._save_config_file(silent=True))
+
+    def _save_config_file(self, silent=False):
+        if self._save_config_after_id is not None:
+            try:
+                self.master.after_cancel(self._save_config_after_id)
+            except Exception:
+                pass
+            self._save_config_after_id = None
+        try:
+            data = self._collect_settings_data()
+            tmp_path = CONFIG_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as jf:
+                json.dump(data, jf, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, CONFIG_FILE)
+            self.settings_changed = False
+            if not silent:
+                self.log(f"設定已變更，自動保存於 {CONFIG_FILE}")
+            return True
+        except Exception as e:
+            if not silent:
+                self.log(f"自動儲存設定檔失敗: {e}")
+            return False
+
     def _bind_settings_changes(self):
         for var in [self.api_key_var, self.model_name_var, self.use_custom_endpoint_var, self.custom_base_url_var, self.chunk_duration_var, self.temp_dir_var, self.output_dir_var, self.correction_threshold_var, self.overlap_tolerance_var, self.truncation_threshold_var, self.language_var, self.max_chars_var, self.enable_report_var, self.keep_prompt_var, self.keep_partial_audio_var, self.workers_var, self.rpm_var, self.empty_abort_threshold_var]:
             var.trace_add("write", self._set_settings_changed)
+        for var in (self.api_key_var, self.use_custom_endpoint_var, self.custom_base_url_var):
+            var.trace_add("write", self._schedule_auto_fetch_models)
+        self.api_key_entry.bind("<FocusOut>", lambda e: self._trigger_fetch_models(manual=False))
+        self.api_key_entry.bind("<Return>", lambda e: self._trigger_fetch_models(manual=False))
+        self.base_url_entry.bind("<FocusOut>", lambda e: self._trigger_fetch_models(manual=False))
+        self.base_url_entry.bind("<Return>", lambda e: self._trigger_fetch_models(manual=False))
         self.main_rules_text.bind("<<Modified>>", self._on_text_modified)
+
+    def _schedule_auto_fetch_models(self, *args, delay_ms=700):
+        if self.is_closing:
+            return
+        if self._model_fetch_after_id is not None:
+            try:
+                self.master.after_cancel(self._model_fetch_after_id)
+            except Exception:
+                pass
+            self._model_fetch_after_id = None
+        self._model_fetch_after_id = self.master.after(delay_ms, self._trigger_fetch_models)
+
+    def _trigger_fetch_models(self, manual=False):
+        if self.is_closing:
+            return
+        if self._model_fetch_after_id is not None:
+            try:
+                self.master.after_cancel(self._model_fetch_after_id)
+            except Exception:
+                pass
+            self._model_fetch_after_id = None
+
+        effective_key = (
+            self.api_key_var.get().strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("GOOGLE_API_KEY", "").strip()
+        )
+        use_custom = self.use_custom_endpoint_var.get()
+        base_url = self.custom_base_url_var.get().strip() if use_custom else None
+
+        if not effective_key:
+            if manual:
+                messagebox.showinfo("缺少 API Key", "請先輸入 API Key（或設定環境變數 GEMINI_API_KEY / GOOGLE_API_KEY）後再獲取模型列表。")
+            return
+        if use_custom and not base_url:
+            if manual:
+                messagebox.showerror("配置錯誤", "已勾選「使用自訂端點」，請先填寫 Base URL。")
+            return
+        if not manual and len(effective_key) < 8:
+            return
+
+        cache_key = (effective_key, base_url)
+        if not manual and self._last_fetched_models_key == cache_key:
+            return
+
+        self._model_fetch_seq += 1
+        req_id = self._model_fetch_seq
+        try:
+            self.refresh_models_button.configure(state=tk.DISABLED, text="...")
+        except (tk.TclError, AttributeError):
+            pass
+
+        def _worker():
+            try:
+                models = backend_task.list_available_models(api_key=effective_key, custom_base_url=base_url)
+                self.master.after(0, lambda: self._on_models_fetched(req_id, cache_key, models, None, manual))
+            except Exception as exc:
+                err_msg = str(exc)
+                self.master.after(0, lambda: self._on_models_fetched(req_id, cache_key, None, err_msg, manual))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_models_fetched(self, req_id, cache_key, models, error, manual):
+        if self.is_closing or req_id != self._model_fetch_seq:
+            return
+        try:
+            self.refresh_models_button.configure(
+                text="刷新",
+                state=(tk.DISABLED if self.is_running else tk.NORMAL),
+            )
+        except (tk.TclError, AttributeError):
+            pass
+
+        if error or not models:
+            if self._last_fetched_models_key == cache_key:
+                self._last_fetched_models_key = None
+            detail = error or "上游未回傳任何可用生成模型"
+            self.log(f"[模型列表] 獲取可用模型失敗：{detail}")
+            if manual:
+                messagebox.showwarning("獲取模型失敗", f"無法從上游獲取模型列表：\n{detail}")
+            return
+
+        self._last_fetched_models_key = cache_key
+        self.model_name_entry.configure(values=models)
+        current = self.model_name_var.get().strip()
+        if not current:
+            default_pick = "models/gemini-2.5-pro" if "models/gemini-2.5-pro" in models else models[0]
+            self.model_name_var.set(default_pick)
+        self.log(f"[模型列表] 已從上游載入 {len(models)} 個可用模型。")
+        if not self.is_running:
+            self.status_var.set(f"狀態: 已載入 {len(models)} 個可用模型")
 
     def _on_custom_endpoint_toggle(self):
         state = "normal" if self.use_custom_endpoint_var.get() else "disabled"
@@ -1729,8 +1899,55 @@ class TranscriptionApp:
         config = self._build_multi_config_object(segments, merge_only=True)
         self._run_process(config, is_multi_task=True)
 
+    def _terminate_process_tree(self, proc):
+        if not proc:
+            return
+        try:
+            pid = proc.pid
+            if pid and proc.is_alive():
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                else:
+                    proc.terminate()
+            proc.join(timeout=1.5)
+            if proc.is_alive() and hasattr(proc, "kill"):
+                proc.kill()
+                proc.join(timeout=1.0)
+        except Exception as e:
+            try:
+                self.log(f"終止背景程序時發生例外: {e}")
+            except Exception:
+                pass
+        try:
+            upload_tmp = os.path.join(self.temp_dir_var.get().strip(), "_api_upload_tmp")
+            if os.path.isdir(upload_tmp):
+                shutil.rmtree(upload_tmp, ignore_errors=True)
+        except Exception:
+            pass
+
+    def _stop_transcription(self):
+        if not self.is_running or not self.process:
+            return
+        task_id = self._task_seq
+        proc = self.process
+        self._aborted_task_ids.add(task_id)
+        try:
+            self.stop_button.configure(state=tk.DISABLED, text="中止中...")
+        except (tk.TclError, AttributeError):
+            pass
+        self.status_var.set("狀態：正在強制中止任務...")
+        self.log("[中止] 正在強制停止當前任務，請稍候...")
+        threading.Thread(target=self._terminate_process_tree, args=(proc,), daemon=True).start()
+
     def _run_process(self, config, is_summary_task=False, is_partial_task=False, is_multi_task=False):
         try:
+            self._save_config_file(silent=True)
             if is_summary_task:
                 target_func = backend_task.run_summarize_only_task
             elif is_multi_task:
@@ -1739,17 +1956,26 @@ class TranscriptionApp:
                 target_func = backend_task.run_partial_transcription_task
             else:
                 target_func = backend_task.run_transcription_task
-            self.process = multiprocessing.Process(target=process_wrapper, args=(target_func, config, self.log_queue))
-            self.process.start()
-            threading.Thread(target=self._wait_for_process, daemon=True).start()
+            self._task_seq += 1
+            task_id = self._task_seq
+            self.log_queue = multiprocessing.Queue()
+            proc = multiprocessing.Process(target=process_wrapper, args=(target_func, config, self.log_queue))
+            self.process = proc
+            proc.start()
+            threading.Thread(target=self._wait_for_process, args=(proc, task_id, self.log_queue), daemon=True).start()
         except Exception as e:
             self.log(f"\n!!! 啟動背景任務失敗 !!!\n{e}\n"); self.is_running = False; self._set_ui_state(tk.NORMAL)
 
-    def _wait_for_process(self):
-        if self.process:
-            self.process.join(); exit_code = self.process.exitcode
-            self.process = None; self.is_running = False
-            self.log_queue.put(('TASK_COMPLETE', exit_code))
+    def _wait_for_process(self, proc, task_id, q):
+        proc.join()
+        exit_code = proc.exitcode
+        if self.process is proc:
+            self.process = None
+            self.is_running = False
+        try:
+            q.put(('TASK_COMPLETE', task_id, exit_code))
+        except Exception:
+            pass
 
     def _process_log_queue(self):
         if self.is_closing: return
@@ -1770,18 +1996,29 @@ class TranscriptionApp:
                         else: self.log("使用者選擇不重試 SRT轉錄情況報告 生成。"); self.status_var.set("狀態：任務結束 (報告生成失敗)")
                     else: self.log(line)
                 elif isinstance(item, tuple) and item[0] == 'TASK_COMPLETE':
-                    self.last_exit_code = item[1]
-                    # 後端日誌已包含退出碼，此處可簡化
-                    # self.log(f"\n後端程序已結束。 (退出碼: {self.last_exit_code} - {'成功' if self.last_exit_code == 0 else '發生錯誤'})\n")
+                    if len(item) == 3:
+                        _, task_id, exit_code = item
+                    else:
+                        task_id, exit_code = self._task_seq, item[1]
+                    if task_id != self._task_seq:
+                        continue
+                    self.last_exit_code = exit_code
+                    self.is_running = False
                     self._set_ui_state(tk.NORMAL)
-                    if self.last_exit_code != 0: messagebox.showerror("任務失敗", "任務因錯誤而中止。\n請檢查日誌以獲取詳細資訊。")
+                    if task_id in self._aborted_task_ids:
+                        self._aborted_task_ids.discard(task_id)
+                        self.log("[中止] 任務已強制停止（已完成的分段保留於暫存資料夾，下次可選擇恢復任務）。")
+                        self.status_var.set("狀態：任務已中止")
+                    elif self.last_exit_code != 0:
+                        messagebox.showerror("任務失敗", "任務因錯誤而中止。\n請檢查日誌以獲取詳細資訊。")
+                        self.status_var.set("狀態：任務結束")
                     else:
                         if self.is_partial_task: final_message = "局部轉錄任務已成功完成。"
                         elif getattr(self, 'is_multi_task', False): final_message = "多區段轉錄與合併已成功完成。"
                         elif self.transcription_actually_performed: final_message = "轉錄程序已成功完成。"
                         else: final_message = "已完成檢查，所有區塊先前均已處理完成，故未執行新的轉錄。"
                         messagebox.showinfo("任務完成", final_message)
-                    self.status_var.set("狀態：任務結束")
+                        self.status_var.set("狀態：任務結束")
         except queue.Empty: pass
         self.master.after(100, self._process_log_queue)
 
@@ -1790,6 +2027,7 @@ class TranscriptionApp:
         if not f: return
         try:
             with open(f, "r", encoding="utf-8") as jf: data = json.load(jf)
+            self._loading_settings = True
             self.main_rules_text.unbind("<<Modified>>")
             self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", "models/gemini-2.5-pro")); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
             self.use_custom_endpoint_var.set(data.get("use_custom_endpoint", False)); self.custom_base_url_var.set(data.get("custom_base_url", ""))
@@ -1806,10 +2044,12 @@ class TranscriptionApp:
                     orig, trans = t[0], t[1]; gender = t[2] if len(t) > 2 and t[2] in GENDER_OPTIONS else GENDER_OPTIONS[0]
                     self.terms_tree.insert("", tk.END, values=(orig, trans, gender))
             self.log(f"成功從 {os.path.basename(f)} 載入設定。")
-            self.settings_changed = True
         except Exception as e: messagebox.showerror("讀取失敗", f"設定檔格式錯誤或檔案損毀：{e}")
         finally:
+            self._loading_settings = False
             self.main_rules_text.edit_modified(False); self.main_rules_text.bind("<<Modified>>", self._on_text_modified); self._ensure_parameter_entries_editable()
+            self._save_config_file(silent=True)
+            self._schedule_auto_fetch_models(delay_ms=200)
 
     def _collect_settings_data(self):
         terms = [list(self.terms_tree.item(child)["values"]) for child in self.terms_tree.get_children()]
@@ -1819,8 +2059,8 @@ class TranscriptionApp:
             "use_custom_endpoint": self.use_custom_endpoint_var.get(),
             "custom_base_url": self.custom_base_url_var.get(),
             "chunk_duration": self.chunk_duration_var.get(),
-            "temp_dir": self.temp_dir_var.get(),
-            "output_dir": self.output_dir_var.get(),
+            "temp_dir": self.temp_dir_var.get().strip(),
+            "output_dir": self.output_dir_var.get().strip(),
             "correction_threshold": self.correction_threshold_var.get(),
             "overlap_tolerance": self.overlap_tolerance_var.get(),
             "truncation_threshold": self.truncation_threshold_var.get(),
@@ -1900,10 +2140,12 @@ class TranscriptionApp:
             self.on_closing(ask_confirm=False, save_only=True)
             self.settings_changed = False
             self._ensure_parameter_entries_editable()
+            self._schedule_auto_fetch_models(delay_ms=200)
             return
         if messagebox.askyesno("載入設定", f"偵測到上次的設定檔 ({os.path.basename(CONFIG_FILE)})。\n是否要載入？"):
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as jf: data = json.load(jf)
+                self._loading_settings = True
                 self.main_rules_text.unbind("<<Modified>>")
                 self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", "models/gemini-2.5-pro")); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
                 self.use_custom_endpoint_var.set(data.get("use_custom_endpoint", False)); self.custom_base_url_var.set(data.get("custom_base_url", ""))
@@ -1922,9 +2164,17 @@ class TranscriptionApp:
                 self.log(f"成功從 {CONFIG_FILE} 載入設定。")
             except Exception as e: self.log(f"自動載入設定檔失敗：{e}")
             finally:
+                self._loading_settings = False
+                self.settings_changed = False
                 self.main_rules_text.edit_modified(False); self.main_rules_text.bind("<<Modified>>", self._on_text_modified); self._set_ui_state(tk.NORMAL)
+                try:
+                    self.lookup_chunk_duration_var.set(self.chunk_duration_var.get())
+                except AttributeError:
+                    pass
+                self._schedule_auto_fetch_models(delay_ms=200)
         else: 
             self.main_rules_text.edit_modified(False); self._set_ui_state(tk.NORMAL)
+            self._schedule_auto_fetch_models(delay_ms=200)
 
     def _ensure_parameter_entries_editable(self):
         self._set_ui_state(tk.NORMAL)
@@ -1942,15 +2192,9 @@ class TranscriptionApp:
         if ask_confirm and self.is_running and self.process and self.process.is_alive():
             if not messagebox.askokcancel("關閉確認", "任務尚在執行，確定要強制終止並關閉程式？"):
                 self.is_closing = False; return
-            try: self.process.terminate(); self.process.join(timeout=2)
-            except Exception as e: self.log(f"終止背景任務時出錯: {e}")
-        if self.settings_changed or save_only:
-            try:
-                data = self._collect_settings_data()
-                with open(CONFIG_FILE, "w", encoding="utf-8") as jf: json.dump(data, jf, indent=2, ensure_ascii=False)
-                if ask_confirm: self.log(f"設定已變更，自動保存於 {CONFIG_FILE}")
-            except Exception as e:
-                if ask_confirm: self.log(f"自動儲存設定檔失敗: {e}")
+            self._terminate_process_tree(self.process)
+        if self.settings_changed or save_only or self._save_config_after_id is not None:
+            self._save_config_file(silent=not ask_confirm)
         if not save_only:
              self.master.destroy()
 
@@ -1959,7 +2203,10 @@ def main():
     os.chdir(APP_PATH)
     root = tk.Tk()
     app = TranscriptionApp(root)
-    root.mainloop()
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        app.on_closing(ask_confirm=False)
 
 if __name__ == "__main__":
     main()

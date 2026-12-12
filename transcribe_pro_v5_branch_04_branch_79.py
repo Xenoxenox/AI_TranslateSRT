@@ -30,6 +30,7 @@
 # 22.【v5_6_78 上傳安全副本】: 送 API 前會複製一份短英文暫存檔作為上傳來源，避免中文、日文、特殊符號或過長檔名造成 SDK 上傳編碼錯誤；SRT、raw、absolute 與日誌對照仍使用原本區段檔名。
 # 23.【v5_6_79 上傳副本短名化】: 上傳副本檔名改為 up-000001.mp3 格式，每次新任務重新從 1 編號；上傳後立即刪除副本，避免殘留。
 # 24.【Fork 整合升級】: 整合自訂 Vertex AI 相容端點與內聯音訊 (--custom_base_url)、輸出目錄與 logs/ 日誌分離 (--output_dir)、以及翻譯場景日文假名守衛 (U+3040-U+30FF 自動重試)。
+# 25.【模型列表自動拉取】: 新增 list_available_models()，支援官方 Gemini API 與自訂 Vertex/中轉端點自動獲取並排序可用模型。
 import os
 import sys
 import subprocess
@@ -40,7 +41,11 @@ import argparse
 import logging
 import time
 import io
+import json
 import math
+import urllib.error
+import urllib.parse
+import urllib.request
 from types import SimpleNamespace
 
 # NEW: 併發與限速所需 import
@@ -114,6 +119,121 @@ def _make_client(config):
             http_options=genai_types.HttpOptions(base_url=base_url, api_version='v1')
         )
     return genai.Client(api_key=api_key)
+
+_EXCLUDED_MODEL_KEYWORDS = ("embedding", "imagen", "veo", "aqa", "-tts", "_tts")
+
+def _is_usable_generation_model(name, supported_actions=None):
+    if not name or not isinstance(name, str):
+        return False
+    if supported_actions:
+        actions = {str(a) for a in supported_actions}
+        if "generateContent" not in actions and "generate_content" not in actions:
+            return False
+    lower = name.lower()
+    return not any(k in lower for k in _EXCLUDED_MODEL_KEYWORDS)
+
+def _model_sort_key(name):
+    lower = name.lower()
+    is_gemini = 0 if "gemini" in lower else 1
+    ver_match = re.search(r"gemini-(\d+)(?:\.(\d+))?", lower)
+    major = int(ver_match.group(1)) if ver_match else 0
+    minor = int(ver_match.group(2) or 0) if ver_match else 0
+    is_preview = 1 if ("preview" in lower or "exp" in lower) else 0
+    tier = 0 if "-pro" in lower else (1 if "-flash" in lower and "lite" not in lower else 2)
+    return (is_gemini, -major, -minor, is_preview, tier, lower)
+
+def _extract_models_from_payload(payload):
+    found = []
+    if not isinstance(payload, dict):
+        return found
+    for item in payload.get("models") or payload.get("publisherModels") or []:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name") or item.get("id") or ""
+        if name.startswith("publishers/google/models/"):
+            name = "models/" + name[len("publishers/google/models/"):]
+        actions = item.get("supportedGenerationMethods") or item.get("supportedActions")
+        if _is_usable_generation_model(name, actions):
+            found.append(name)
+    for item in payload.get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("id") or item.get("name") or ""
+        if _is_usable_generation_model(name):
+            found.append(name)
+    return found
+
+def list_available_models(api_key=None, custom_base_url=None, timeout=10):
+    """從官方 Gemini API 或自訂中轉端點獲取可用生成模型清單。"""
+    effective_key = (api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    if not effective_key:
+        raise ValueError("未提供 API Key")
+    base_url = (custom_base_url or "").strip() or None
+
+    collected = []
+    sdk_error = None
+    try:
+        client = _make_client(SimpleNamespace(api_key=effective_key, custom_base_url=base_url))
+        for m in client.models.list():
+            name = getattr(m, "name", None) or ""
+            if name.startswith("publishers/google/models/"):
+                name = "models/" + name[len("publishers/google/models/"):]
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None)
+            if _is_usable_generation_model(name, actions):
+                collected.append(name)
+    except Exception as e:
+        sdk_error = e
+
+    # 自訂中轉端點常將模型目錄掛載於 /v1/models、/api/v1/models 或 /v1beta/models
+    if not collected and base_url:
+        parts = urllib.parse.urlsplit(base_url.rstrip("/"))
+        if not parts.scheme or not parts.netloc:
+            raise ValueError(f"無效的自訂端點 URL: {base_url}")
+        base = base_url.rstrip("/")
+        origin = f"{parts.scheme}://{parts.netloc}"
+        candidates = []
+        for u in (
+            f"{base}/v1beta/models",
+            f"{base}/v1/models",
+            f"{base}/models",
+            f"{origin}/v1beta/models",
+            f"{origin}/v1/models",
+            f"{origin}/api/v1/models",
+        ):
+            if u not in candidates:
+                candidates.append(u)
+
+        headers = {
+            "Authorization": f"Bearer {effective_key}",
+            "x-goog-api-key": effective_key,
+            "Accept": "application/json",
+            "User-Agent": "AI_TranslateSRT/3.0",
+        }
+        last_http_err = None
+        for url in candidates:
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                extracted = _extract_models_from_payload(payload)
+                if extracted:
+                    collected.extend(extracted)
+                    break
+            except urllib.error.HTTPError as he:
+                if he.code in (401, 403):
+                    raise RuntimeError(f"API Key 驗證失敗 (HTTP {he.code})") from he
+                last_http_err = he
+            except Exception as exc:
+                last_http_err = exc
+
+        if not collected and (sdk_error or last_http_err):
+            raise RuntimeError(str(sdk_error or last_http_err))
+
+    elif not collected and sdk_error:
+        raise RuntimeError(str(sdk_error))
+
+    unique_models = sorted(set(collected), key=_model_sort_key)
+    return unique_models
 
 def force_utf8_encoding():
     if sys.stdout.encoding != 'utf-8':

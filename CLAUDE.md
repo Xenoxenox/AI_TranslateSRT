@@ -32,9 +32,9 @@ python transcribe_pro_v5_branch_04_branch_79.py --file 影片.mp4 --ffmpeg_path 
 - **跨程序執行**：GUI 不直接呼叫後端函式，而是把後端任務丟進 `multiprocessing.Process`（透過 `process_wrapper`）執行，日誌經 `multiprocessing.Queue` 回傳並即時顯示（含 `[STATUS]` 狀態列同步）。`multiprocessing.freeze_support()` 是 PyInstaller 打包必需。
 - **config 物件**：`_build_config_object()`、`_build_partial_config_object()`、`_build_multi_config_object()` 組出 `SimpleNamespace`，欄位與後端 CLI 的 argparse 參數對應。改後端 CLI 參數時，這裡要同步。
 - **區段清單主流程（v3.0）**：選檔後自動讀取時長並加入「整部影片」區段，支援多區段新增/修改/匯入/匯出、重疊檢查與單段補跑；「開始轉錄」與「僅重新合併SRT」預設走 `run_multi_partial_transcription_task`。另保留 `run_transcription_task`、`run_partial_transcription_task`、`run_summarize_only_task`。
-- **場景預設與語言下拉**：內建 `ASMR日译中`（含聽譯專用子模板與假名禁用約束）與 `ASMR日文转写` 場景預設，手動修改規則時自動切回「自訂」。
-- GUI worker 會在 queue flush 後用 `os._exit()` 強制退出，避免 genai/grpc 背景執行緒讓父程序 `join()` 永久等待。
-- `config.json` 在程式關閉時自動寫入 `APP_PATH`，**內含介面上的 API Key**（明碼），已列入 `.gitignore`，啟動時可選擇載入。改動設定欄位時記得呼叫 `_set_settings_changed` 並同步 `_collect_settings_data()`。
+- **場景預設、模型自動拉取與語言下拉**：輸入 API Key 或切換自訂端點後背景防抖呼叫 `backend_task.list_available_models()` 填入模型下拉清單（亦支援手動刷新與手填）；內建 `ASMR日译中`（含聽譯專用子模板與假名禁用約束）與 `ASMR日文转写` 場景預設，手動修改規則時自動切回「自訂」。
+- GUI worker 會在 queue flush 後用 `os._exit()` 強制退出，避免 genai/grpc 背景執行緒讓父程序 `join()` 永久等待；每次啟動任務皆建立獨立 `multiprocessing.Queue` 並支援「中止任務」按鈕強制終止整個子程序樹（Windows 使用 `taskkill /F /T`）。
+- `config.json` 在設定變更時（400ms 防抖原子寫入）及任務啟動/程式關閉時自動寫入 `APP_PATH`，**內含介面上的 API Key**（明碼），已列入 `.gitignore`，啟動時可選擇載入。改動設定欄位時記得呼叫 `_set_settings_changed` 並同步 `_collect_settings_data()`。
 - GUI 佈局：主介面內容包進外層 `tk.Canvas` 垂直滾動容器（視窗最小尺寸 `820x600`），`_on_mousewheel` 對內層 `tk.Text` 放行避免劫持滾輪，參數區標籤列固定最小寬度避免截斷。
 
 ### 後端 `transcribe_pro_v5_branch_04_branch_79.py`

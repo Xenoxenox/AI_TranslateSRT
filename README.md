@@ -4,7 +4,7 @@
 
 本倉庫已同步升級至上游 `v3.0` 最新版本，並完整保留本分支新增功能：
 - **上游 v3.0 新特性**：多區段轉錄清單（自由挑選轉錄時段並合併為 `_selected.srt`）、以完整時間範圍比對的 Resume 恢復機制、官方上傳自動建立短英文安全副本（`up-000001.mp3`）、`65s + 0~15s` 基礎等待隨機抖動重試、緊湊型新版介面排版。
-- **本分支保留特性**：Vertex AI 相容自訂端點與內聯音訊（`--custom_base_url`）、自訂輸出目錄與 `logs/` 日誌分離（`--output_dir`）、ASMR 場景預設與語言下拉選單、ASMR 日譯中假名泄漏守衛（U+3040–U+30FF 自動重試）、外層 Canvas 滾動與內層文字框滾輪防劫持、子程序 `os._exit` 安全退出與即時 `[STATUS]` 狀態回傳、Windows PyInstaller 單檔打包配置（`AI_TranslateSRT.spec`）。
+- **本分支保留特性**：Vertex AI 相容自訂端點與內聯音訊（`--custom_base_url`）、輸入 API Key 自動拉取上游模型清單、自訂輸出目錄與 `logs/` 日誌分離（`--output_dir`）、ASMR 場景預設與語言下拉選單、ASMR 日譯中假名泄漏守衛（U+3040–U+30FF 自動重試）、外層 Canvas 滾動與內層文字框滾輪防劫持、子程序 `os._exit` 安全退出與即時 `[STATUS]` 狀態回傳、Windows PyInstaller 單檔打包配置（`AI_TranslateSRT.spec`）。
 
 ## 下載與快速開始（Windows）
 
@@ -53,12 +53,12 @@ python transcribe_pro_v5_branch_04_branch_79.py --file video.mp4 --ffmpeg_path f
 ## 基本操作流程
 
 1. **選擇來源檔案**：挑選影片或音訊後，下方「區段清單」會自動加入整部影片時長。
-2. **執行參數設定**：填入 API Key（或使用環境變數 `GEMINI_API_KEY` / `GOOGLE_API_KEY`）、確認模型（建議 `models/gemini-2.5-pro` 或 `models/gemini-2.5-flash`），按需設定輸出目錄、分段秒數與 RPM。
+2. **執行參數設定**：填入 API Key（或使用環境變數 `GEMINI_API_KEY` / `GOOGLE_API_KEY`）後，程式會自動從上游拉取可用模型列表供下拉選用（亦可點「刷新」重新獲取或手動輸入，建議 `models/gemini-2.5-pro` 或 `models/gemini-2.5-flash`），按需設定輸出目錄、分段秒數與 RPM。
    - 若勾選 **「使用自訂端點」**，請填入 Vertex AI 相容 Base URL（如 `https://example.com/api/vertex-ai`）。
 3. **設定轉錄與翻譯規則**：可套用場景預設，或在「進階設定」指定目標語言、單行字數與專有名詞術語表。
    - 請勿刪除主要規則大括號 `{}` 內的佔位符（`{language}`、`{max_chars}`、`{fifth_priority}`、`{sixth_priority}`、`{seventh_priority}`、`{final_instruction}`）。
 4. **調整區段清單（選填）**：若只需轉錄特定時段，可修改或新增多個區段（支援 `00:12:30,000 --> 00:58:10,000 備註`、CSV 或 Tab 格式）。
-5. **開始轉錄**：點擊「開始轉錄」，即時日誌與狀態列會同步顯示進度；中途關閉後重開可選擇「恢復任務」依時間範圍跳過已完成小段。
+5. **開始與中止轉錄**：點擊「開始轉錄」，即時日誌與狀態列會同步顯示進度；若遇網路異常、選錯模型或無需等待重試倒數，可隨時點擊 **「中止任務」** 立即強制停止後端程序（已完成的小段仍保留於 `temp/`，下次可選擇「恢復任務」續跑）。修改輸出目錄等設定時會即時自動保存至 `config.json`，避免異常關閉遺失設定。
 
 ## 輸出檔案
 
