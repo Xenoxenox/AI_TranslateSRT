@@ -94,6 +94,8 @@ jobs:
           import subprocess
           import sys
 
+          sys.path.insert(0, os.getcwd())
+
           if os.path.exists("config.json"):
               raise SystemExit("Security gate failed: config.json exists in repository workspace!")
 
