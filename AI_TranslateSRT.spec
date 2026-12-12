@@ -4,7 +4,7 @@
 # 重要約束：
 #   - 不打包 config.json（含明碼 API Key，使用者首次啟動自行填入後由程式於關閉時生成）
 #   - 不打包 ffmpeg.exe（隨發布包置於 exe 同目錄，由 get_ffmpeg_path() 在執行期定位）
-#   - 入口為 GUI；後端 transcribe_pro_v6 以 import 方式被收集
+#   - 入口為 GUI；後端 transcribe_pro_v5_branch_04_branch_79 以 import 方式被收集
 #   - multiprocessing 子程序依賴 freeze_support()（程式內已呼叫）
 
 from PyInstaller.utils.hooks import collect_all
@@ -18,14 +18,14 @@ for _pkg in ('google.genai', 'google.auth', 'grpc', 'google.protobuf'):
     _hiddenimports += h
 
 _hiddenimports += [
-    'transcribe_pro_v6',
+    'transcribe_pro_v5_branch_04_branch_79',
     'multiprocessing',
     'tkinter',
     'tkinter.scrolledtext',
 ]
 
 a = Analysis(
-    ['transcribe_pro_gui_v2_85.py'],
+    ['transcribe_pro_gui_v2_93.py'],
     pathex=[],
     binaries=_binaries,
     datas=_datas,
@@ -45,7 +45,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='AI_TranslateSRT_v2.1.2',
+    name='AI_TranslateSRT_v3.0.0',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
