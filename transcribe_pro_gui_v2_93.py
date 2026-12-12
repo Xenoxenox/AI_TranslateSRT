@@ -18,6 +18,7 @@
 # 13.【Fork 整合升級】: 整合外層 Canvas 滾動與內層文字框滾輪放行、自訂端點設定、輸出目錄設定、ASMR 場景預設與語言下拉選單、即時 [STATUS] 狀態同步及子程序 os._exit 安全退出。
 # 14.【模型列表自動獲取】: 輸入 API Key（或切換自訂端點）後背景防抖拉取上游可用模型清單供下拉選用，並支援手動刷新。
 # 15.【設定即時保存與中止任務】: 修改輸出目錄等設定或啟動任務時自動原子寫入 config.json 防止強退遺失；新增「中止任務」按鈕支援強制終止後端程序樹與隔離日誌佇列。
+# 16.【任務快照】: 轉錄啟動時在暫存目錄保存最近一次任務；啟動確認後恢復設定與來源，不自動開跑。
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox, simpledialog
 from tkinter import font as tkfont
@@ -165,6 +166,8 @@ APP_PATH = get_application_path()
 # ==============================================================================
 CORE_SCRIPT_NAME = "transcribe_pro_v5_branch_04_branch_79.py"
 CONFIG_FILE = os.path.join(APP_PATH, "config.json")
+TASK_SNAPSHOT_NAME = "last_task.json"
+TASK_SNAPSHOT_CONNECTION_FIELDS = ("api_key", "custom_base_url", "use_custom_endpoint")
 GENDER_OPTIONS = ["未指定", "男", "女"]
 LANGUAGE_PRESETS = ["繁體中文", "简体中文", "日本語", "English"]
 DEFAULT_MODEL_OPTIONS = ["models/gemini-2.5-pro", "models/gemini-2.5-flash"]
@@ -425,6 +428,305 @@ def get_indices_from_files(file_list, regex):
     return indices
 
 # ==============================================================================
+#  輸出格式、批量佇列與離線轉換的純輔助函式（不建立 Tk 控件，供 UI 與測試共用）
+# ==============================================================================
+EXPORT_FORMATS = ("srt", "lrc", "vtt")
+DEFAULT_EXPORT_FORMATS = ["srt"]
+MEDIA_EXTENSIONS = frozenset({
+    ".mp3", ".wav", ".m4a", ".mp4", ".mkv", ".flac", ".aac", ".ogg", ".webm",
+    ".mov", ".avi", ".wmv", ".3gp", ".opus", ".alac", ".aiff", ".flv", ".m4v",
+    ".ts", ".m2ts", ".mpg", ".mpeg", ".rm", ".rmvb",
+})
+BATCH_STATUS_PREFIX = "[BATCH_STATUS]"
+BATCH_SUMMARY_PREFIX = "[BATCH_SUMMARY]"
+BATCH_STATES = ("pending", "processing", "completed", "failed", "aborted")
+BATCH_STATE_LABELS = {
+    "pending": "待處理",
+    "processing": "轉錄中",
+    "completed": "已完成",
+    "failed": "失敗",
+    "aborted": "已中止",
+}
+_BATCH_STATE_ALIASES = {
+    "transcribing": "processing",
+    "running": "processing",
+    "started": "processing",
+    "queued": "pending",
+    "waiting": "pending",
+    "success": "completed",
+    "succeeded": "completed",
+    "error": "failed",
+    "cancelled": "aborted",
+    "canceled": "aborted",
+}
+
+def normalize_export_formats(value):
+    """轉為小寫、去重保序的格式清單；缺省或全無效時回退為僅 srt。"""
+    if value is None:
+        return list(DEFAULT_EXPORT_FORMATS)
+    if isinstance(value, str):
+        raw = [part for part in re.split(r"[\s,]+", value.strip()) if part]
+    elif isinstance(value, (set, frozenset)):
+        raw = [str(part) for part in value]
+    else:
+        raw = [str(part) for part in value]
+    normalized = []
+    for item in raw:
+        name = str(item).strip().lower().lstrip(".")
+        if name in EXPORT_FORMATS and name not in normalized:
+            normalized.append(name)
+    return normalized or list(DEFAULT_EXPORT_FORMATS)
+
+def apply_export_format_toggle(selected, fmt, enabled):
+    """回傳切換後的格式清單；可能為空，由呼叫端負責維持至少一種。"""
+    fmt = str(fmt).strip().lower().lstrip(".")
+    current = [f for f in (selected or []) if f in EXPORT_FORMATS]
+    current = list(dict.fromkeys(current))
+    if enabled:
+        if fmt in EXPORT_FORMATS and fmt not in current:
+            current.append(fmt)
+    else:
+        current = [f for f in current if f != fmt]
+    return current
+
+def ensure_export_format_selection(selected, fallback="srt"):
+    """保證至少一種格式；空集合時回退為 fallback（預設 srt）。"""
+    kept = [f for f in (selected or []) if f in EXPORT_FORMATS]
+    kept = list(dict.fromkeys(kept))
+    if kept:
+        return kept
+    return [fallback] if fallback in EXPORT_FORMATS else list(DEFAULT_EXPORT_FORMATS)
+
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(os.path.normpath(path)))
+
+def _walk_files(root, recursive):
+    for current, dirs, names in os.walk(root):
+        dirs.sort()
+        for name in sorted(names):
+            yield os.path.join(current, name)
+        if not recursive:
+            dirs[:] = []
+
+def _collect_files(entries, extensions, recursive=False):
+    files = []
+    seen = set()
+    for entry in entries or []:
+        if not entry:
+            continue
+        entry = os.path.normpath(str(entry))
+        if os.path.isdir(entry):
+            candidates = _walk_files(entry, bool(recursive))
+        elif os.path.isfile(entry):
+            candidates = (entry,)
+        else:
+            continue
+        for path in candidates:
+            if os.path.splitext(path)[1].lower() not in extensions:
+                continue
+            key = _path_key(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(os.path.normpath(path))
+    return files
+
+def collect_media_files(entries, recursive=False):
+    return _collect_files(entries, MEDIA_EXTENSIONS, recursive=recursive)
+
+def collect_srt_files(entries, recursive=False):
+    return _collect_files(entries, frozenset({".srt"}), recursive=recursive)
+
+def find_output_stem_collisions(paths, output_dir):
+    """共用輸出目錄中，同名 stem（不分大小寫）的多個來源。空白目錄不回報。"""
+    if not output_dir:
+        return {}
+    groups = {}
+    for path in paths or []:
+        stem = os.path.splitext(os.path.basename(str(path)))[0].lower()
+        if not stem:
+            continue
+        groups.setdefault(stem, []).append(path)
+    return {stem: items for stem, items in groups.items() if len(items) > 1}
+def export_formats_from_settings(data):
+    """Read format flags from current or legacy GUI settings."""
+    data = data if isinstance(data, dict) else {}
+    if not any(f"export_{fmt}" in data for fmt in EXPORT_FORMATS):
+        return list(DEFAULT_EXPORT_FORMATS)
+    selected = [fmt for fmt in EXPORT_FORMATS if data.get(f"export_{fmt}", fmt == "srt")]
+    return ensure_export_format_selection(selected)
+
+
+def export_format_settings(format_vars):
+    return {f"export_{fmt}": bool(var.get()) for fmt, var in format_vars.items()}
+
+def batch_settings_from_settings(data):
+    """Load mode and unattended resume preferences with backward-compatible defaults."""
+    data = data if isinstance(data, dict) else {}
+    mode = data.get("app_mode", "single")
+    resume = data.get("batch_resume", "恢復任務")
+    if mode not in ("single", "batch"):
+        mode = "single"
+    if resume not in ("自動偵測", "恢復任務", "重新開始"):
+        resume = "恢復任務"
+    return {
+        "app_mode": mode,
+        "batch_recursive": bool(data.get("batch_recursive", False)),
+        "batch_resume": resume,
+    }
+
+def parse_batch_status_line(line):
+    """解析 [BATCH_STATUS] 行；支援後端 index=/total=/state=/file= 與 tab 分隔格式。"""
+    if not isinstance(line, str):
+        return None
+    text = line.strip()
+    if not text.startswith(BATCH_STATUS_PREFIX):
+        return None
+    rest = text[len(BATCH_STATUS_PREFIX):].strip()
+    index = total = None
+    path = ""
+    state = ""
+    if "\t" in rest:
+        fields = [f.strip() for f in rest.split("\t")]
+        if len(fields) >= 4 and fields[0].isdigit() and fields[1].isdigit():
+            index, total = int(fields[0]), int(fields[1])
+            path, state = fields[2], fields[3]
+    if index is None:
+        m_index = re.search(r"\bindex=(\d+)", rest)
+        m_total = re.search(r"\btotal=(\d+)", rest)
+        m_state = re.search(r"\bstate=([A-Za-z_]+)", rest)
+        m_file = re.search(r"\bfile=(.+)$", rest)
+        if not (m_index and m_total and m_state and m_file):
+            return None
+        index, total = int(m_index.group(1)), int(m_total.group(1))
+        state, path = m_state.group(1), m_file.group(1).strip()
+    state = state.lower()
+    state = _BATCH_STATE_ALIASES.get(state, state)
+    if state not in BATCH_STATES or not path:
+        return None
+    return {
+        "index": index,
+        "total": total,
+        "path": os.path.normpath(path),
+        "state": state,
+    }
+
+def parse_batch_summary_line(line):
+    """解析後端 [BATCH_SUMMARY] 行；非摘要行回傳 None。"""
+    if not isinstance(line, str):
+        return None
+    text = line.strip()
+    if not text.startswith(BATCH_SUMMARY_PREFIX):
+        return None
+    result = {}
+    for key, value in re.findall(r"([A-Za-z_]+)=([^\s]+)", text[len(BATCH_SUMMARY_PREFIX):]):
+        try:
+            result[key] = int(value)
+        except ValueError:
+            try:
+                result[key] = float(value)
+            except ValueError:
+                result[key] = value
+    return result or None
+
+class BatchQueueModel:
+    """批量佇列的無 Tk 狀態模型：保序、去重、狀態轉移與中止記帳。"""
+    def __init__(self, paths=None):
+        self.entries = []
+        if paths:
+            self.add_paths(paths)
+
+    def add_paths(self, paths):
+        existing = {_path_key(entry["path"]) for entry in self.entries}
+        added = 0
+        for path in paths or []:
+            if not path:
+                continue
+            norm = os.path.normpath(str(path))
+            key = _path_key(norm)
+            if key in existing:
+                continue
+            self.entries.append({"path": norm, "state": "pending"})
+            existing.add(key)
+            added += 1
+        return added
+
+    def paths(self):
+        return [entry["path"] for entry in self.entries]
+
+    def find_index(self, path):
+        key = _path_key(path)
+        for idx, entry in enumerate(self.entries):
+            if _path_key(entry["path"]) == key:
+                return idx
+        return -1
+
+    def set_state(self, index, state):
+        if not (0 <= index < len(self.entries)):
+            return False
+        state = str(state).lower()
+        state = _BATCH_STATE_ALIASES.get(state, state)
+        if state not in BATCH_STATES:
+            return False
+        self.entries[index]["state"] = state
+        return True
+
+    def set_state_for_path(self, path, state):
+        index = self.find_index(path)
+        return self.set_state(index, state) if index >= 0 else False
+
+    def remove(self, indices):
+        removed = 0
+        for index in sorted({int(i) for i in indices}, reverse=True):
+            if 0 <= index < len(self.entries):
+                del self.entries[index]
+                removed += 1
+        return removed
+
+    def clear(self):
+        self.entries = []
+
+    def move_up(self, index):
+        if 1 <= index < len(self.entries):
+            self.entries[index - 1], self.entries[index] = self.entries[index], self.entries[index - 1]
+            return index - 1
+        return -1
+
+    def move_down(self, index):
+        if 0 <= index < len(self.entries) - 1:
+            self.entries[index + 1], self.entries[index] = self.entries[index], self.entries[index + 1]
+            return index + 1
+        return -1
+
+    def reset_states(self):
+        for entry in self.entries:
+            entry["state"] = "pending"
+
+    def abort_pending(self):
+        """中止時只把尚未開始的項目標記 aborted。"""
+        count = 0
+        for entry in self.entries:
+            if entry["state"] == "pending":
+                entry["state"] = "aborted"
+                count += 1
+        return count
+
+    def abort_unfinished(self):
+        """任務真正結束後，把 pending/processing 都收斂為 aborted。"""
+        count = 0
+        for entry in self.entries:
+            if entry["state"] in ("pending", "processing"):
+                entry["state"] = "aborted"
+                count += 1
+        return count
+
+    def counts(self):
+        counts = {state: 0 for state in BATCH_STATES}
+        for entry in self.entries:
+            counts[entry["state"]] = counts.get(entry["state"], 0) + 1
+        return counts
+
+# ==============================================================================
 #  GUI 對話方塊
 # ==============================================================================
 class AddOrEditTermDialog(simpledialog.Dialog):
@@ -522,8 +824,27 @@ class TranscriptionApp:
         self._last_fetched_models_key = None
         self._save_config_after_id = None
         self._loading_settings = False
+        self._last_task_snapshot = None
         self._task_seq = 0
         self._aborted_task_ids = set()
+
+        # --- 輸出格式、批量佇列與離線轉換狀態 ---
+        self.export_format_vars = {}
+        self._updating_export_formats = False
+        self.app_mode_var = tk.StringVar(value="single")
+        self.batch_model = BatchQueueModel()
+        self.batch_recursive_var = tk.BooleanVar(value=False)
+        self.batch_resume_var = tk.StringVar(value="恢復任務")
+        self.is_batch_task = False
+        self._batch_last_summary = None
+        self.batch_status_var = tk.StringVar(value="佇列：0 個檔案")
+        self.conversion_inputs = []
+        self.conversion_recursive_var = tk.BooleanVar(value=False)
+        self.conversion_lrc_var = tk.BooleanVar(value=True)
+        self.conversion_vtt_var = tk.BooleanVar(value=True)
+        self.conversion_result_var = tk.StringVar(value="結果：尚未轉換")
+        self._conversion_running = False
+
         self._setup_styles_and_fonts()
         self._create_widgets()
         self._bind_settings_changes()
@@ -652,11 +973,67 @@ class TranscriptionApp:
         # --- 1. 選擇來源檔案 ---
         file_frame = ttk.LabelFrame(main_frame, text=" 1. 選擇來源檔案 ", padding="10")
         file_frame.pack(fill=tk.X, padx=5, pady=5)
-        self.browse_button = ttk.Button(file_frame, text="選擇檔案...", command=self._select_file)
+
+        mode_bar = ttk.Frame(file_frame)
+        mode_bar.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(mode_bar, text="模式:").pack(side=tk.LEFT, padx=(0, 5))
+        self.mode_single_radio = ttk.Radiobutton(mode_bar, text="單檔模式", value="single", variable=self.app_mode_var, command=self._on_mode_changed)
+        self.mode_single_radio.pack(side=tk.LEFT, padx=(0, 10))
+        self.mode_batch_radio = ttk.Radiobutton(mode_bar, text="批量佇列模式", value="batch", variable=self.app_mode_var, command=self._on_mode_changed)
+        self.mode_batch_radio.pack(side=tk.LEFT)
+
+        self.single_file_row = ttk.Frame(file_frame)
+        self.single_file_row.pack(side=tk.TOP, fill=tk.X, pady=(6, 0))
+        self.browse_button = ttk.Button(self.single_file_row, text="選擇檔案...", command=self._select_file)
         self.browse_button.pack(side=tk.RIGHT)
         self.file_path_var = tk.StringVar()
-        self.file_path_label = ttk.Label(file_frame, textvariable=self.file_path_var, anchor="w", relief="sunken", padding=(5, 2))
+        self.file_path_label = ttk.Label(self.single_file_row, textvariable=self.file_path_var, anchor="w", relief="sunken", padding=(5, 2))
         self.file_path_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+
+        # --- 1b. 批量佇列（預設隱藏，切到批量模式才顯示） ---
+        self.batch_frame = ttk.Frame(file_frame)
+        batch_tree_frame = ttk.Frame(self.batch_frame)
+        batch_tree_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(6, 4))
+        batch_tree_frame.columnconfigure(0, weight=1)
+        self.batch_tree = ttk.Treeview(batch_tree_frame, columns=("order", "path", "state"), show="headings", height=5)
+        self.batch_tree.heading("order", text="#")
+        self.batch_tree.heading("path", text="檔案")
+        self.batch_tree.heading("state", text="狀態")
+        self.batch_tree.column("order", width=40, anchor=tk.CENTER, stretch=False)
+        self.batch_tree.column("path", width=560, anchor=tk.W)
+        self.batch_tree.column("state", width=90, anchor=tk.CENTER, stretch=False)
+        self.batch_tree.grid(row=0, column=0, sticky="nsew")
+        batch_scrollbar = ttk.Scrollbar(batch_tree_frame, orient="vertical", command=self.batch_tree.yview)
+        self.batch_tree.configure(yscrollcommand=batch_scrollbar.set)
+        batch_scrollbar.grid(row=0, column=1, sticky="ns")
+
+        batch_button_frame = ttk.Frame(self.batch_frame)
+        batch_button_frame.pack(side=tk.TOP, fill=tk.X)
+        self.batch_add_files_button = ttk.Button(batch_button_frame, text="加入檔案...", command=self._batch_add_files)
+        self.batch_add_files_button.pack(side=tk.LEFT, padx=(0, 4))
+        self.batch_add_folder_button = ttk.Button(batch_button_frame, text="加入資料夾...", command=self._batch_add_folder)
+        self.batch_add_folder_button.pack(side=tk.LEFT, padx=4)
+        self.batch_move_up_button = ttk.Button(batch_button_frame, text="上移", command=lambda: self._batch_move(-1))
+        self.batch_move_up_button.pack(side=tk.LEFT, padx=4)
+        self.batch_move_down_button = ttk.Button(batch_button_frame, text="下移", command=lambda: self._batch_move(1))
+        self.batch_move_down_button.pack(side=tk.LEFT, padx=4)
+        self.batch_remove_button = ttk.Button(batch_button_frame, text="移除選定", command=self._batch_remove_selected)
+        self.batch_remove_button.pack(side=tk.LEFT, padx=4)
+        self.batch_clear_button = ttk.Button(batch_button_frame, text="清空", command=self._batch_clear)
+        self.batch_clear_button.pack(side=tk.LEFT, padx=4)
+        self.batch_recursive_check = ttk.Checkbutton(batch_button_frame, text="資料夾遞迴掃描", variable=self.batch_recursive_var)
+        self.batch_recursive_check.pack(side=tk.LEFT, padx=(12, 4))
+
+        batch_action_frame = ttk.Frame(self.batch_frame)
+        batch_action_frame.pack(side=tk.TOP, fill=tk.X, pady=(4, 0))
+        ttk.Label(batch_action_frame, text="續傳策略:").pack(side=tk.LEFT, padx=(0, 4))
+        self.batch_resume_combo = ttk.Combobox(batch_action_frame, textvariable=self.batch_resume_var, state="readonly", width=10, values=["自動偵測", "恢復任務", "重新開始"])
+        self.batch_resume_combo.pack(side=tk.LEFT, padx=(0, 10))
+        self.batch_start_button = ttk.Button(batch_action_frame, text="開始批量轉錄", command=self._start_batch_transcription)
+        self.batch_start_button.pack(side=tk.LEFT, padx=4)
+        self.batch_status_label = ttk.Label(batch_action_frame, textvariable=self.batch_status_var)
+        self.batch_status_label.pack(side=tk.LEFT, padx=10, fill=tk.X, expand=True)
+        CreateToolTip(self.batch_resume_combo, "自動偵測：沿用後端判斷；恢復任務：跳過已有暫存分段；重新開始：清除該檔暫存後重跑。")
 
         # --- 2. 執行參數設定：放在上方，方便先設定後看區段 ---
         params_frame = ttk.LabelFrame(main_frame, text=" 2. 執行參數設定 ", padding="10")
@@ -752,6 +1129,18 @@ class TranscriptionApp:
         self.keep_prompt_check.pack(side=tk.LEFT, padx=(0, 10))
         self.keep_partial_audio_check = ttk.Checkbutton(check_frame, text="保留切出的區段音訊檔", variable=self.keep_partial_audio_var)
         self.keep_partial_audio_check.pack(side=tk.LEFT)
+
+        format_frame = ttk.Frame(params_frame)
+        format_frame.grid(row=7, column=0, columnspan=6, sticky="w", padx=5, pady=2)
+        ttk.Label(format_frame, text="輸出格式 (至少一種):").pack(side=tk.LEFT, padx=(0, 6))
+        self.export_format_checks = {}
+        for fmt, label in (("srt", "SRT (.srt)"), ("lrc", "LRC (.lrc)"), ("vtt", "VTT (.vtt)")):
+            var = tk.BooleanVar(value=(fmt == "srt"))
+            check = ttk.Checkbutton(format_frame, text=label, variable=var, command=lambda f=fmt: self._on_export_format_toggled(f))
+            check.pack(side=tk.LEFT, padx=(0, 10))
+            self.export_format_vars[fmt] = var
+            self.export_format_checks[fmt] = check
+        CreateToolTip(format_frame, "未勾選 SRT 時，最終不輸出 .srt，但暫存標準主字幕仍保留供續傳與重新合併。")
 
         # --- 3. 設定轉錄與翻譯規則 ---
         self.prompt_frame = ttk.LabelFrame(main_frame, text=" 3. 設定轉錄與翻譯規則 ", padding="3")
@@ -911,6 +1300,51 @@ class TranscriptionApp:
         self.lookup_result_label = ttk.Label(tab_lookup, textvariable=self.lookup_result_var, font=(self.preferred_font, 10, 'bold'), foreground="blue")
         self.lookup_result_label.pack(anchor="w", pady=5)
 
+        tab_convert = ttk.Frame(self.toolbox_notebook, padding="8")
+        self.toolbox_notebook.add(tab_convert, text="字幕格式轉換")
+        tab_convert.columnconfigure(0, weight=1)
+        ttk.Label(tab_convert, text="離線把既有 SRT 轉成 LRC／VTT，不需 API Key、不啟動 FFmpeg 或 Gemini。資料夾只掃描 .srt。", font=(self.preferred_font, 9)).grid(row=0, column=0, sticky="w", pady=(0, 5))
+
+        convert_list_frame = ttk.Frame(tab_convert)
+        convert_list_frame.grid(row=1, column=0, sticky="nsew")
+        convert_list_frame.columnconfigure(0, weight=1)
+        self.conversion_listbox = tk.Listbox(convert_list_frame, height=5, selectmode=tk.EXTENDED)
+        self.conversion_listbox.grid(row=0, column=0, sticky="nsew")
+        convert_scrollbar = ttk.Scrollbar(convert_list_frame, orient="vertical", command=self.conversion_listbox.yview)
+        self.conversion_listbox.configure(yscrollcommand=convert_scrollbar.set)
+        convert_scrollbar.grid(row=0, column=1, sticky="ns")
+
+        convert_button_frame = ttk.Frame(tab_convert)
+        convert_button_frame.grid(row=2, column=0, sticky="ew", pady=(5, 4))
+        self.conversion_add_files_button = ttk.Button(convert_button_frame, text="加入 SRT 檔案...", command=self._conversion_add_files)
+        self.conversion_add_files_button.pack(side=tk.LEFT, padx=(0, 4))
+        self.conversion_add_folder_button = ttk.Button(convert_button_frame, text="加入資料夾...", command=self._conversion_add_folder)
+        self.conversion_add_folder_button.pack(side=tk.LEFT, padx=4)
+        self.conversion_remove_button = ttk.Button(convert_button_frame, text="移除選定", command=self._conversion_remove_selected)
+        self.conversion_remove_button.pack(side=tk.LEFT, padx=4)
+        self.conversion_clear_button = ttk.Button(convert_button_frame, text="清空", command=self._conversion_clear)
+        self.conversion_clear_button.pack(side=tk.LEFT, padx=4)
+        self.conversion_recursive_check = ttk.Checkbutton(convert_button_frame, text="資料夾遞迴掃描", variable=self.conversion_recursive_var)
+        self.conversion_recursive_check.pack(side=tk.LEFT, padx=(12, 4))
+
+        convert_option_frame = ttk.Frame(tab_convert)
+        convert_option_frame.grid(row=3, column=0, sticky="w", pady=(0, 4))
+        ttk.Label(convert_option_frame, text="目標格式:").pack(side=tk.LEFT, padx=(0, 6))
+        self.conversion_lrc_check = ttk.Checkbutton(convert_option_frame, text="LRC (.lrc)", variable=self.conversion_lrc_var)
+        self.conversion_lrc_check.pack(side=tk.LEFT, padx=(0, 10))
+        self.conversion_vtt_check = ttk.Checkbutton(convert_option_frame, text="VTT (.vtt)", variable=self.conversion_vtt_var)
+        self.conversion_vtt_check.pack(side=tk.LEFT, padx=(0, 16))
+        ttk.Label(convert_option_frame, text="輸出目錄：沿用上方「輸出目錄」設定（留空＝各來源資料夾）").pack(side=tk.LEFT)
+
+        convert_action_frame = ttk.Frame(tab_convert)
+        convert_action_frame.grid(row=4, column=0, sticky="ew", pady=(0, 4))
+        self.conversion_browse_button = ttk.Button(convert_action_frame, text="選擇輸出目錄...", command=self._select_output_dir)
+        self.conversion_browse_button.pack(side=tk.LEFT, padx=(0, 6))
+        self.conversion_start_button = ttk.Button(convert_action_frame, text="開始轉換", command=self._start_offline_conversion)
+        self.conversion_start_button.pack(side=tk.LEFT, padx=4)
+        self.conversion_result_label = ttk.Label(convert_action_frame, textvariable=self.conversion_result_var, foreground="blue")
+        self.conversion_result_label.pack(side=tk.LEFT, padx=10)
+
         # --- 5. 執行與日誌 ---
         action_frame = ttk.Frame(main_frame, padding="5")
         action_frame.pack(fill=tk.X, padx=5, pady=5)
@@ -1014,6 +1448,17 @@ class TranscriptionApp:
             self.multi_start_entry, self.multi_end_entry, self.multi_label_entry,
             self.add_manual_segment_button, self.segment_example_button
         ]
+        widgets_to_toggle.extend([
+            self.mode_single_radio, self.mode_batch_radio,
+            self.batch_add_files_button, self.batch_add_folder_button, self.batch_move_up_button,
+            self.batch_move_down_button, self.batch_remove_button, self.batch_clear_button,
+            self.batch_recursive_check, self.batch_resume_combo, self.batch_start_button,
+            self.conversion_add_files_button, self.conversion_add_folder_button,
+            self.conversion_remove_button, self.conversion_clear_button,
+            self.conversion_recursive_check, self.conversion_lrc_check, self.conversion_vtt_check,
+            self.conversion_browse_button, self.conversion_start_button,
+            *self.export_format_checks.values(),
+        ])
         for widget in widgets_to_toggle:
             if widget is None:
                 continue
@@ -1025,12 +1470,14 @@ class TranscriptionApp:
             self._on_custom_endpoint_toggle()
             try:
                 self.scene_preset_combo.configure(state="readonly")
+                self.batch_resume_combo.configure(state="readonly")
             except (tk.TclError, AttributeError):
                 pass
             try:
                 self.stop_button.configure(state=tk.DISABLED, text="中止任務")
             except (tk.TclError, AttributeError):
                 pass
+            self._on_mode_changed()
         else:
             try:
                 self.base_url_entry.configure(state=tk.DISABLED)
@@ -1091,6 +1538,8 @@ class TranscriptionApp:
             self._save_config_after_id = None
         try:
             data = self._collect_settings_data()
+            if self._last_task_snapshot:
+                data["last_task_snapshot"] = self._last_task_snapshot
             tmp_path = CONFIG_FILE + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as jf:
                 json.dump(data, jf, indent=2, ensure_ascii=False)
@@ -1106,6 +1555,10 @@ class TranscriptionApp:
 
     def _bind_settings_changes(self):
         for var in [self.api_key_var, self.model_name_var, self.use_custom_endpoint_var, self.custom_base_url_var, self.chunk_duration_var, self.temp_dir_var, self.output_dir_var, self.correction_threshold_var, self.overlap_tolerance_var, self.truncation_threshold_var, self.language_var, self.max_chars_var, self.enable_report_var, self.keep_prompt_var, self.keep_partial_audio_var, self.workers_var, self.rpm_var, self.empty_abort_threshold_var]:
+            var.trace_add("write", self._set_settings_changed)
+        for var in (self.app_mode_var, self.batch_recursive_var, self.batch_resume_var,
+                    self.conversion_recursive_var, self.conversion_lrc_var, self.conversion_vtt_var,
+                    *self.export_format_vars.values()):
             var.trace_add("write", self._set_settings_changed)
         for var in (self.api_key_var, self.use_custom_endpoint_var, self.custom_base_url_var):
             var.trace_add("write", self._schedule_auto_fetch_models)
@@ -1344,6 +1797,7 @@ class TranscriptionApp:
         config.overlap_tolerance = float(self.overlap_tolerance_var.get()); config.truncation_threshold = int(self.truncation_threshold_var.get())
         config.workers = int(self.workers_var.get()); config.rpm = int(self.rpm_var.get())
         config.empty_abort_threshold = int(self.empty_abort_threshold_var.get())
+        config.export_formats = self._selected_export_formats()
         config.prompt_text = self._build_full_prompt() if not merge_only and not summarize_only else ""
         config.merge_only = merge_only; config.resume = resume; config.recreate = recreate
         config.enable_report = self.enable_report_var.get(); config.keep_prompt_file = self.keep_prompt_var.get()
@@ -1369,6 +1823,201 @@ class TranscriptionApp:
         if merge_only:
             config.prompt_text = ""
         return config
+    def _selected_export_formats(self):
+        return ensure_export_format_selection([
+            fmt for fmt, var in self.export_format_vars.items() if var.get()
+        ])
+
+    def _set_export_formats(self, selected):
+        selected = ensure_export_format_selection(selected)
+        self._updating_export_formats = True
+        try:
+            for fmt, var in self.export_format_vars.items():
+                var.set(fmt in selected)
+        finally:
+            self._updating_export_formats = False
+
+    def _on_export_format_toggled(self, fmt):
+        if self._updating_export_formats:
+            return
+        selected = [name for name, var in self.export_format_vars.items() if var.get()]
+        if not selected:
+            self._set_export_formats([fmt])
+            messagebox.showinfo("至少選擇一種格式", "最終輸出至少需要選擇一種字幕格式。")
+
+    def _on_mode_changed(self):
+        if self.app_mode_var.get() == "batch":
+            self.single_file_row.pack_forget()
+            self.batch_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(6, 0))
+            self.merge_button.configure(state=tk.DISABLED)
+        else:
+            self.batch_frame.pack_forget()
+            self.single_file_row.pack(side=tk.TOP, fill=tk.X, pady=(6, 0))
+            self.merge_button.configure(state=tk.DISABLED if self.is_running else tk.NORMAL)
+        self._refresh_batch_view()
+
+    def _refresh_batch_view(self, selected_index=None):
+        self.batch_tree.delete(*self.batch_tree.get_children())
+        for index, entry in enumerate(self.batch_model.entries):
+            self.batch_tree.insert("", tk.END, iid=str(index), values=(
+                index + 1, entry["path"], BATCH_STATE_LABELS[entry["state"]],
+            ))
+        if selected_index is not None and 0 <= selected_index < len(self.batch_model.entries):
+            self.batch_tree.selection_set(str(selected_index))
+            self.batch_tree.see(str(selected_index))
+        counts = self.batch_model.counts()
+        self.batch_status_var.set(
+            f"佇列：{len(self.batch_model.entries)} 個檔案；待處理 {counts['pending']}，"
+            f"完成 {counts['completed']}，失敗 {counts['failed']}，已中止 {counts['aborted']}"
+        )
+
+    def _batch_add_files(self):
+        paths = filedialog.askopenfilenames(
+            title="加入批量佇列檔案",
+            filetypes=[("支援的影音檔", ";".join(f"*{ext}" for ext in sorted(MEDIA_EXTENSIONS))), ("所有檔案", "*.*")],
+        )
+        if paths:
+            self.batch_model.add_paths(collect_media_files(paths))
+            self._refresh_batch_view()
+
+    def _batch_add_folder(self):
+        folder = filedialog.askdirectory(title="加入影音資料夾")
+        if folder:
+            paths = collect_media_files([folder], recursive=self.batch_recursive_var.get())
+            self.batch_model.add_paths(paths)
+            self._refresh_batch_view()
+
+    def _batch_move(self, direction):
+        selected = self.batch_tree.selection()
+        if len(selected) != 1:
+            return
+        index = int(selected[0])
+        moved = self.batch_model.move_up(index) if direction < 0 else self.batch_model.move_down(index)
+        if moved >= 0:
+            self._refresh_batch_view(moved)
+
+    def _batch_remove_selected(self):
+        self.batch_model.remove(int(index) for index in self.batch_tree.selection())
+        self._refresh_batch_view()
+
+    def _batch_clear(self):
+        if self.is_running or not self.batch_model.entries:
+            return
+        self.batch_model.clear()
+        self._refresh_batch_view()
+
+    def _conversion_refresh_view(self):
+        self.conversion_listbox.delete(0, tk.END)
+        for path in self.conversion_inputs:
+            self.conversion_listbox.insert(tk.END, path)
+
+    def _conversion_add_files(self):
+        paths = filedialog.askopenfilenames(
+            title="加入 SRT 檔案", filetypes=[("SRT 字幕", "*.srt"), ("所有檔案", "*.*")]
+        )
+        if paths:
+            self.conversion_inputs = list(dict.fromkeys(
+                self.conversion_inputs + collect_srt_files(paths)
+            ))
+            self._conversion_refresh_view()
+
+    def _conversion_add_folder(self):
+        folder = filedialog.askdirectory(title="掃描 SRT 資料夾")
+        if folder:
+            paths = collect_srt_files([folder], recursive=self.conversion_recursive_var.get())
+            self.conversion_inputs = list(dict.fromkeys(self.conversion_inputs + paths))
+            self._conversion_refresh_view()
+
+    def _conversion_remove_selected(self):
+        for index in reversed(self.conversion_listbox.curselection()):
+            del self.conversion_inputs[index]
+        self._conversion_refresh_view()
+
+    def _conversion_clear(self):
+        if self._conversion_running:
+            return
+        self.conversion_inputs = []
+        self._conversion_refresh_view()
+
+    def _start_offline_conversion(self):
+        if self._conversion_running:
+            return
+        formats = [fmt for fmt, var in (("lrc", self.conversion_lrc_var), ("vtt", self.conversion_vtt_var)) if var.get()]
+        if not self.conversion_inputs:
+            messagebox.showinfo("尚未選擇字幕", "請先加入 SRT 檔案或資料夾。")
+            return
+        if not formats:
+            messagebox.showinfo("尚未選擇格式", "請至少選擇一種衍生字幕格式。")
+            return
+        output_dir = self.output_dir_var.get().strip() or None
+        self._conversion_running = True
+        self.conversion_start_button.configure(state=tk.DISABLED)
+        self.conversion_result_var.set("結果：轉換中…")
+        threading.Thread(
+            target=self._convert_srt_worker,
+            args=(list(self.conversion_inputs), formats, output_dir), daemon=True,
+        ).start()
+
+    def _convert_srt_worker(self, inputs, formats, output_dir):
+        try:
+            result = backend_task.convert_srt_files(inputs, formats, output_dir, False)
+            self.master.after(0, lambda: self._finish_srt_conversion(*result))
+        except Exception as exc:
+            error = str(exc)
+            self.master.after(0, lambda: self._finish_srt_conversion(0, [("", error)]))
+
+    def _finish_srt_conversion(self, success_count, failures):
+        self._conversion_running = False
+        self.conversion_start_button.configure(state=tk.NORMAL)
+        self.conversion_result_var.set(f"結果：成功 {success_count}，失敗 {len(failures)}")
+        self.log(self.conversion_result_var.get())
+        for source, error in failures:
+            self.log(f"[字幕轉換失敗] {source}: {error}")
+
+    def _start_batch_transcription(self):
+        if self.is_running:
+            messagebox.showinfo("執行中", "已有任務在執行。")
+            return
+        files = self.batch_model.paths()
+        if not files:
+            messagebox.showinfo("批量佇列為空", "請先加入影音檔或資料夾。")
+            return
+        if not self.language_var.get().strip():
+            messagebox.showinfo("缺少資訊", "請填寫要翻譯成的語言！")
+            return
+        if self.use_custom_endpoint_var.get() and not self.custom_base_url_var.get().strip():
+            messagebox.showerror("配置錯誤", "已勾選「使用自訂端點」，但 Base URL 為空。")
+            return
+        formats = self._selected_export_formats()
+        strategy = self.batch_resume_var.get()
+        confirmation = f"檔案數：{len(files)}\n輸出格式：{', '.join(formats)}\n續傳策略：{strategy}"
+        if not messagebox.askyesno("確認批量轉錄", confirmation + "\n\n是否開始？"):
+            return
+        collisions = find_output_stem_collisions(files, self.output_dir_var.get().strip())
+        if collisions:
+            names = "、".join(os.path.basename(path) for paths in collisions.values() for path in paths)
+            if not messagebox.askyesno("輸出檔名衝突", f"指定的輸出目錄中有同名來源，輸出可能互相覆蓋：\n{names}\n\n仍要繼續？"):
+                return
+
+        self.batch_model.reset_states()
+        self._refresh_batch_view()
+        self.is_batch_task = True
+        self.is_multi_task = False
+        self.is_partial_task = False
+        self.transcription_actually_performed = False
+        self.last_exit_code = None
+        resume = strategy == "恢復任務"
+        recreate = strategy == "重新開始"
+        config = self._build_config_object(resume=resume, recreate=recreate)
+        config.input_file = None
+        config.input_files = files
+        config.recursive = False
+        self.is_running = True
+        self._set_ui_state(tk.DISABLED)
+        self.status_var.set(f"狀態：批量佇列開始，{len(files)} 個檔案")
+        self.log(f"啟動批量佇列：{len(files)} 個檔案")
+        self._run_process(config, is_batch_task=True)
+
 
     def _time_to_ms(self, time_str):
         return (int(time_str[0:2])*3600 + int(time_str[3:5])*60 + int(time_str[6:8])) * 1000 + int(time_str[9:12])
@@ -1804,6 +2453,9 @@ class TranscriptionApp:
             return "cancel"
 
     def _start_transcription(self, merge_only=False, summarize_only=False, log_file_to_summarize=None):
+        if self.app_mode_var.get() == "batch" and not summarize_only and not merge_only:
+            self._start_batch_transcription()
+            return
         if self.is_running:
             messagebox.showinfo("執行中", "已有任務在執行。")
             return
@@ -1945,11 +2597,75 @@ class TranscriptionApp:
         self.log("[中止] 正在強制停止當前任務，請稍候...")
         threading.Thread(target=self._terminate_process_tree, args=(proc,), daemon=True).start()
 
-    def _run_process(self, config, is_summary_task=False, is_partial_task=False, is_multi_task=False):
+    def _save_task_snapshot(self, config, is_partial_task):
+        settings = self._collect_settings_data()
+        for field in TASK_SNAPSHOT_CONNECTION_FIELDS:
+            settings.pop(field, None)
+        settings["temp_dir"] = os.path.abspath(config.temp_dir)
+        input_files = getattr(config, "input_files", None) or []
+        settings["app_mode"] = "batch" if input_files else "single"
+        if input_files and config.recreate:
+            # 再次開啟快照時應續傳，不應沿用會刪除已有暫存的策略。
+            settings["batch_resume"] = "恢復任務"
+        segments = getattr(config, "multi_segments", [])
+        if is_partial_task:
+            segments = [{"start_time": config.start_time, "end_time": config.end_time, "label": ""}]
+        snapshot = {
+            "settings": settings,
+            "input_file": config.input_file,
+            "input_files": input_files,
+            "segments": segments,
+        }
+        path = os.path.join(settings["temp_dir"], TASK_SNAPSHOT_NAME)
+        backend_task.write_text_atomically(path, json.dumps(snapshot, ensure_ascii=False, indent=2))
+        self._last_task_snapshot = path
+
+    def _read_task_snapshot(self):
+        if not self._last_task_snapshot:
+            return None
         try:
+            with open(self._last_task_snapshot, encoding="utf-8-sig") as handle:
+                snapshot = json.load(handle)
+            if (not isinstance(snapshot, dict) or not isinstance(snapshot.get("settings"), dict)
+                    or not isinstance(snapshot.get("input_files"), list)
+                    or not all(isinstance(path, str) for path in snapshot["input_files"])
+                    or not isinstance(snapshot.get("input_file") or "", str)
+                    or not isinstance(snapshot.get("segments"), list)
+                    or not all(isinstance(segment, dict) and all(
+                        isinstance(segment.get(key), str) for key in ("start_time", "end_time", "label")
+                    ) for segment in snapshot["segments"])):
+                raise ValueError("任務快照格式不正確")
+            return snapshot
+        except (OSError, ValueError) as exc:
+            self.log(f"無法載入任務快照，改用一般設定：{exc}")
+            return None
+
+    def _restore_task_sources(self, snapshot):
+        self.full_file_path = snapshot.get("input_file") or ""
+        self.file_path_var.set(self._get_display_path(self.full_file_path))
+        self.segment_tree.delete(*self.segment_tree.get_children())
+        for segment in snapshot["segments"]:
+            item = self.segment_tree.insert("", tk.END, values=(
+                segment["start_time"], segment["end_time"], segment["label"],
+            ))
+            if len(snapshot["segments"]) == 1:
+                self.segment_tree.selection_set(item)
+        self.batch_model.clear()
+        self.batch_model.add_paths(snapshot["input_files"])
+        self.status_var.set("狀態：已恢復上次任務設定，等待開始轉錄")
+
+    def _run_process(self, config, is_summary_task=False, is_partial_task=False, is_multi_task=False, is_batch_task=False):
+        try:
+            if not (is_summary_task or config.merge_only):
+                try:
+                    self._save_task_snapshot(config, is_partial_task)
+                except OSError as exc:
+                    self.log(f"無法保存任務快照：{exc}")
             self._save_config_file(silent=True)
             if is_summary_task:
                 target_func = backend_task.run_summarize_only_task
+            elif is_batch_task:
+                target_func = backend_task.run_batch_transcription_task
             elif is_multi_task:
                 target_func = backend_task.run_multi_partial_transcription_task
             elif is_partial_task:
@@ -1985,6 +2701,14 @@ class TranscriptionApp:
                 if isinstance(item, str):
                     line = item.rstrip()
                     if "INFO -" in line and "發送轉錄請求" in line: self.transcription_actually_performed = True
+                    batch_status = parse_batch_status_line(line)
+                    if batch_status:
+                        self.batch_model.set_state_for_path(batch_status["path"], batch_status["state"])
+                        self._refresh_batch_view()
+                    summary = parse_batch_summary_line(line)
+                    if summary:
+                        self._batch_last_summary = summary
+                        self.batch_status_var.set(f"批次完成：成功 {summary.get('succeeded', 0)}，失敗 {summary.get('failed', 0)}")
                     if "[STATUS]" in line:
                         status_text = line.split("[STATUS]", 1)[1].strip()
                         self.status_var.set(f"狀態：{status_text}")
@@ -2007,18 +2731,35 @@ class TranscriptionApp:
                     self._set_ui_state(tk.NORMAL)
                     if task_id in self._aborted_task_ids:
                         self._aborted_task_ids.discard(task_id)
+                        if self.is_batch_task:
+                            self.batch_model.abort_unfinished()
+                            self._refresh_batch_view()
                         self.log("[中止] 任務已強制停止（已完成的分段保留於暫存資料夾，下次可選擇恢復任務）。")
                         self.status_var.set("狀態：任務已中止")
                     elif self.last_exit_code != 0:
-                        messagebox.showerror("任務失敗", "任務因錯誤而中止。\n請檢查日誌以獲取詳細資訊。")
-                        self.status_var.set("狀態：任務結束")
+                        if self.is_batch_task:
+                            self.batch_model.abort_unfinished()
+                            counts = self.batch_model.counts()
+                            self._refresh_batch_view()
+                            messagebox.showinfo(
+                                "批量佇列完成（有失敗）",
+                                f"成功 {counts['completed']}，失敗 {counts['failed']}，已中止 {counts['aborted']}。\n請檢查日誌中的失敗原因。",
+                            )
+                            self.status_var.set("狀態：批量佇列部分失敗")
+                        else:
+                            messagebox.showerror("任務失敗", "任務因錯誤而中止。\n請檢查日誌以獲取詳細資訊。")
+                            self.status_var.set("狀態：任務結束")
                     else:
-                        if self.is_partial_task: final_message = "局部轉錄任務已成功完成。"
+                        if self.is_batch_task:
+                            counts = self.batch_model.counts()
+                            final_message = f"批量佇列完成：成功 {counts['completed']}，失敗 {counts['failed']}。"
+                        elif self.is_partial_task: final_message = "局部轉錄任務已成功完成。"
                         elif getattr(self, 'is_multi_task', False): final_message = "多區段轉錄與合併已成功完成。"
                         elif self.transcription_actually_performed: final_message = "轉錄程序已成功完成。"
                         else: final_message = "已完成檢查，所有區塊先前均已處理完成，故未執行新的轉錄。"
                         messagebox.showinfo("任務完成", final_message)
                         self.status_var.set("狀態：任務結束")
+                    self.is_batch_task = False
         except queue.Empty: pass
         self.master.after(100, self._process_log_queue)
 
@@ -2030,8 +2771,13 @@ class TranscriptionApp:
             self._loading_settings = True
             self.main_rules_text.unbind("<<Modified>>")
             self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", "models/gemini-2.5-pro")); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
+            self._set_export_formats(export_formats_from_settings(data))
             self.use_custom_endpoint_var.set(data.get("use_custom_endpoint", False)); self.custom_base_url_var.set(data.get("custom_base_url", ""))
             self.output_dir_var.set(data.get("output_dir", ""))
+            batch_settings = batch_settings_from_settings(data)
+            self.app_mode_var.set(batch_settings["app_mode"])
+            self.batch_recursive_var.set(batch_settings["batch_recursive"])
+            self.batch_resume_var.set(batch_settings["batch_resume"])
             self.temp_dir_var.set(data.get("temp_dir", os.path.join(APP_PATH, "temp"))); self.correction_threshold_var.set(data.get("correction_threshold", "5")); self.overlap_tolerance_var.set(data.get("overlap_tolerance", "0.5"))
             self.truncation_threshold_var.set(data.get("truncation_threshold", "60")); self.workers_var.set(data.get("workers", "1")); self.rpm_var.set(data.get("rpm", "3"))
             self.empty_abort_threshold_var.set(data.get("empty_abort_threshold", "5")); self.language_var.set(data.get("language", "繁體中文")); self.max_chars_var.set(data.get("max_chars", "15"))
@@ -2074,7 +2820,11 @@ class TranscriptionApp:
             "terms_list": terms,
             "enable_report": self.enable_report_var.get(),
             "keep_prompt_file": self.keep_prompt_var.get(),
-            "keep_partial_audio": self.keep_partial_audio_var.get()
+            "keep_partial_audio": self.keep_partial_audio_var.get(),
+            **export_format_settings(self.export_format_vars),
+            "app_mode": self.app_mode_var.get(),
+            "batch_recursive": self.batch_recursive_var.get(),
+            "batch_resume": self.batch_resume_var.get()
         }
 
     def _export_settings(self):
@@ -2142,16 +2892,37 @@ class TranscriptionApp:
             self._ensure_parameter_entries_editable()
             self._schedule_auto_fetch_models(delay_ms=200)
             return
-        if messagebox.askyesno("載入設定", f"偵測到上次的設定檔 ({os.path.basename(CONFIG_FILE)})。\n是否要載入？"):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8-sig") as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                raise ValueError("設定檔必須是 JSON 物件")
+            path = data.get("last_task_snapshot")
+            self._last_task_snapshot = path if isinstance(path, str) else None
+        except (OSError, ValueError) as exc:
+            self.log(f"自動載入設定檔失敗：{exc}")
+            data = None
+        prompt = "偵測到上次的任務快照，是否要恢復來源與轉錄設定？"
+        if not self._last_task_snapshot:
+            prompt = f"偵測到上次的設定檔 ({os.path.basename(CONFIG_FILE)})。\n是否要載入？"
+        if data is not None and messagebox.askyesno("載入設定", prompt):
             try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as jf: data = json.load(jf)
+                snapshot = self._read_task_snapshot()
+                if snapshot:
+                    data.update({key: value for key, value in snapshot["settings"].items()
+                                 if key not in TASK_SNAPSHOT_CONNECTION_FIELDS})
                 self._loading_settings = True
                 self.main_rules_text.unbind("<<Modified>>")
                 self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", "models/gemini-2.5-pro")); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
                 self.use_custom_endpoint_var.set(data.get("use_custom_endpoint", False)); self.custom_base_url_var.set(data.get("custom_base_url", ""))
                 self.output_dir_var.set(data.get("output_dir", ""))
+                batch_settings = batch_settings_from_settings(data)
+                self.app_mode_var.set(batch_settings["app_mode"])
+                self.batch_recursive_var.set(batch_settings["batch_recursive"])
+                self.batch_resume_var.set(batch_settings["batch_resume"])
                 self.temp_dir_var.set(data.get("temp_dir", os.path.join(APP_PATH, "temp"))); self.correction_threshold_var.set(data.get("correction_threshold", "5")); self.overlap_tolerance_var.set(data.get("overlap_tolerance", "0.5"))
                 self.truncation_threshold_var.set(data.get("truncation_threshold", "60")); self.workers_var.set(data.get("workers", "1")); self.rpm_var.set(data.get("rpm", "3"))
+                self._set_export_formats(export_formats_from_settings(data))
                 self.empty_abort_threshold_var.set(data.get("empty_abort_threshold", "5")); self.language_var.set(data.get("language", "繁體中文")); self.max_chars_var.set(data.get("max_chars", "15"))
                 self.scene_preset_var.set(data.get("scene_preset", SCENE_PRESET_CUSTOM))
                 self.enable_report_var.set(data.get("enable_report", True)); self.keep_prompt_var.set(data.get("keep_prompt_file", False)); self.keep_partial_audio_var.set(data.get("keep_partial_audio", True))
@@ -2161,6 +2932,9 @@ class TranscriptionApp:
                     if isinstance(t, list) and len(t) >= 2:
                         orig, trans = t[0], t[1]; gender = t[2] if len(t) > 2 and t[2] in GENDER_OPTIONS else GENDER_OPTIONS[0]
                         self.terms_tree.insert("", tk.END, values=(orig, trans, gender))
+                if snapshot:
+                    self._restore_task_sources(snapshot)
+                    self.log(f"已載入任務快照：{self._last_task_snapshot}")
                 self.log(f"成功從 {CONFIG_FILE} 載入設定。")
             except Exception as e: self.log(f"自動載入設定檔失敗：{e}")
             finally:

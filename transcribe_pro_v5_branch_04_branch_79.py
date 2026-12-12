@@ -43,6 +43,8 @@ import time
 import io
 import json
 import math
+import hashlib
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -376,6 +378,210 @@ def format_timedelta_v7(td):
     minutes, seconds = divmod(remainder, 60)
     milliseconds = td.microseconds // 1000
     return f"{int(hours):02}:{int(minutes):02}:{int(seconds):02},{milliseconds:03}"
+
+
+# ============================================================================
+# 標準主字幕 (Canonical Subtitle) 解析、衍生字幕格式序列化與統一導出
+# ============================================================================
+EXPORT_FORMATS = ("srt", "lrc", "vtt")
+SUPPORTED_MEDIA_EXTENSIONS = frozenset({
+    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff",
+    ".aif", ".amr", ".caf", ".mka", ".mp4", ".mkv", ".mov", ".avi", ".webm",
+    ".wmv", ".flv", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".3gp", ".rm",
+    ".rmvb",
+})
+
+
+def normalize_export_formats(export_formats, default=("srt",)):
+    """將格式設定正規化為小寫、去重、保序的清單；非法或空集合會拋出 ValueError。"""
+    if export_formats is None:
+        export_formats = default
+    if isinstance(export_formats, str):
+        raw = [part for part in re.split(r"[\s,]+", export_formats.strip()) if part]
+    elif isinstance(export_formats, (set, frozenset)):
+        raw = sorted(str(part) for part in export_formats)
+    else:
+        raw = [str(part) for part in export_formats]
+    normalized = []
+    for item in raw:
+        name = item.strip().lower().lstrip(".")
+        if not name:
+            continue
+        if name not in EXPORT_FORMATS:
+            raise ValueError(f"不支援的輸出格式: {item}（可用: {', '.join(EXPORT_FORMATS)}）")
+        if name not in normalized:
+            normalized.append(name)
+    if not normalized:
+        raise ValueError("輸出格式不可為空，至少需選擇 srt、lrc 或 vtt 其中一種。")
+    return normalized
+
+
+def resolve_export_formats(config):
+    """讀取 config.export_formats；舊設定缺欄位或空值時相容回退為僅 srt。"""
+    raw = getattr(config, "export_formats", None)
+    if raw is None:
+        return ["srt"]
+    if isinstance(raw, str) and not raw.strip():
+        return ["srt"]
+    if not isinstance(raw, str) and len(raw) == 0:
+        return ["srt"]
+    return normalize_export_formats(raw)
+
+
+def parse_canonical_subtitle(canonical):
+    """解析標準主字幕內容為條目清單；容忍 BOM、CRLF、缺序號與雜訊行。"""
+    if canonical is None:
+        return []
+    text = str(canonical)
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+
+    entries = []
+    for block in re.split(r"\n[ \t]*\n", text):
+        lines = [line.rstrip() for line in block.split("\n")]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines:
+            continue
+
+        time_index = None
+        for idx, line in enumerate(lines[:3]):
+            if "-->" in line:
+                time_index = idx
+                break
+        if time_index is None:
+            continue
+
+        index = None
+        if time_index > 0:
+            index_match = re.match(r"^\s*(\d+)\s*$", lines[time_index - 1])
+            if index_match:
+                index = int(index_match.group(1))
+        else:
+            index_match = re.match(r"^\s*(\d+)\s*$", lines[0])
+            if index_match and len(lines) > 1 and "-->" in lines[1]:
+                index = int(index_match.group(1))
+
+        time_line = lines[time_index]
+        start_raw, end_raw = [part.strip() for part in time_line.split("-->", 1)]
+        start_td = parse_time_v10(start_raw)
+        end_td = parse_time_v10(end_raw)
+        if start_td is None or end_td is None:
+            logging.warning(f"標準主字幕解析：略過無效時間戳條目 '{time_line}'。")
+            continue
+
+        entries.append({
+            "index": index,
+            "start": start_td,
+            "end": end_td,
+            "text": "\n".join(lines[time_index + 1:]).strip("\n"),
+        })
+    return entries
+
+
+def serialize_canonical_srt(entries):
+    """條目清單序列化為標準主字幕 SRT（重新編號）。"""
+    blocks = []
+    for number, entry in enumerate(entries, start=1):
+        blocks.append(
+            f"{number}\n{format_timedelta_v7(entry['start'])} --> {format_timedelta_v7(entry['end'])}\n{entry['text']}"
+        )
+    return "\n\n".join(blocks) + ("\n\n" if blocks else "")
+
+
+def _format_lrc_timestamp(td):
+    """LRC `[mm:ss.xx]`；分鐘不歸零，百分秒四捨五入且進位。"""
+    us = ((td.days * 86400 + td.seconds) * 1_000_000) + td.microseconds
+    centiseconds = (max(0, us) + 5_000) // 10_000  # 半進位到百分秒
+    minutes, remainder = divmod(centiseconds, 6_000)
+    seconds, hundredths = divmod(remainder, 100)
+    return f"[{minutes:02d}:{seconds:02d}.{hundredths:02d}]"
+
+
+def serialize_lrc(entries):
+    """標準主字幕條目序列化為 LRC；多行合併單行、忽略空白條目、無結束或 ID 標籤。"""
+    lines = []
+    for entry in entries:
+        single_line = " ".join(part.strip() for part in entry["text"].splitlines() if part.strip())
+        if not single_line:
+            continue
+        lines.append(f"{_format_lrc_timestamp(entry['start'])}{single_line}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _format_vtt_timestamp(td):
+    return format_timedelta_v7(td).replace(",", ".")
+
+
+def serialize_vtt(entries):
+    """標準主字幕條目序列化為 WebVTT；省略序號、保留字幕內換行、無 BOM。"""
+    cues = []
+    for entry in entries:
+        if not entry["text"].strip():
+            continue
+        cues.append(
+            f"{_format_vtt_timestamp(entry['start'])} --> {_format_vtt_timestamp(entry['end'])}\n{entry['text']}"
+        )
+    body = "\n\n".join(cues)
+    return "WEBVTT\n\n" + (body + "\n" if body else "")
+
+
+_EXPORT_SERIALIZERS = {
+    "srt": serialize_canonical_srt,
+    "lrc": serialize_lrc,
+    "vtt": serialize_vtt,
+}
+
+
+def write_text_atomically(path, text):
+    """同目錄暫存檔 + os.replace 原子覆蓋；中斷不會留下半寫入內容。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def export_canonical_subtitle(canonical, output_dir, output_stem, export_formats):
+    """統一導出標準主字幕至指定格式。
+
+    canonical 可為標準主字幕內容字串，或已存在的標準主字幕檔案路徑。
+    回傳 {格式: 實際輸出路徑}；同名檔一律冪等覆蓋。
+    """
+    formats = normalize_export_formats(export_formats)
+    source_dir = None
+    if isinstance(canonical, str) and os.path.isfile(canonical):
+        source_dir = os.path.dirname(os.path.abspath(canonical))
+        with open(canonical, "r", encoding="utf-8-sig") as handle:
+            content = handle.read()
+    else:
+        content = "" if canonical is None else str(canonical)
+
+    entries = parse_canonical_subtitle(content)
+    target_dir = output_dir or source_dir or APP_PATH
+    os.makedirs(target_dir, exist_ok=True)
+
+    produced = {}
+    for fmt in formats:
+        path = os.path.join(target_dir, f"{output_stem}.{fmt}")
+        write_text_atomically(path, _EXPORT_SERIALIZERS[fmt](entries))
+        produced[fmt] = path
+    return produced
+
 
 def format_srt_from_text_v16(srt_content, audio_filename, overlap_tolerance_td, chunk_duration_td, max_silence_seconds=10.0):
     srt_content = srt_content.strip().replace('\r\n', '\n').replace('\r', '\n')
@@ -763,18 +969,44 @@ def split_audio(input_file, temp_dir, chunk_duration_seconds, ffmpeg_executable,
         except Exception as e: logging.error(f"補切區塊 {chunk_name} 失敗: {e.stderr.decode() if hasattr(e, 'stderr') else e}")
     return sorted([os.path.join(temp_dir, f) for f in theoretical_chunk_names])
 
-def get_safe_path(base_path):
-    if not os.path.exists(base_path): return base_path
-    directory, filename = os.path.split(base_path)
-    name, ext = os.path.splitext(filename)
-    counter = 1
-    while True:
-        new_path = os.path.join(directory, f"{name}_{counter}{ext}")
-        if not os.path.exists(new_path): return new_path
-        counter += 1
+def _media_duration_seconds(config):
+    """取得來源影音長度（秒）；優先使用 config.media_duration_seconds 以便離線判別。"""
+    override = getattr(config, 'media_duration_seconds', None)
+    if override is not None:
+        try:
+            return float(override)
+        except (TypeError, ValueError):
+            return None
+    input_file = getattr(config, 'input_file', None)
+    ffmpeg_executable = getattr(config, 'ffmpeg_path', None)
+    if not input_file or not ffmpeg_executable:
+        return None
+    try:
+        return get_media_duration(input_file, ffmpeg_executable)
+    except Exception:
+        return None
 
-def _ensure_logs_dir():
-    d = os.path.join(APP_PATH, "logs")
+
+def is_full_film_segment_set(config, parsed_segments, tolerance_seconds=1.0):
+    """區段清單是否為「唯一且完整的整部影片區段」。"""
+    if len(parsed_segments) != 1:
+        return False
+    start_td, end_td, _, _ = parsed_segments[0]
+    if start_td != timedelta(0):
+        return False
+    duration_seconds = _media_duration_seconds(config)
+    if duration_seconds is None:
+        return False
+    return abs(end_td.total_seconds() - duration_seconds) <= tolerance_seconds
+
+
+def resolve_output_stem(file_basename, full_film):
+    """整部輸出使用來源 stem；自訂區段清單保留 `_selected` 語意。"""
+    return file_basename if full_film else f"{file_basename}_selected"
+
+def _ensure_logs_dir(config=None):
+    d = getattr(config, 'log_dir', None) if config is not None else None
+    d = d or os.path.join(APP_PATH, "logs")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -786,36 +1018,70 @@ def _resolve_output_dir(config):
     src = getattr(config, 'input_file', None)
     return os.path.dirname(os.path.abspath(src)) if src else APP_PATH
 
-def merge_srts(srt_files, final_srt_path, chunk_duration_seconds):
-    logging.info(f"[STATUS] 正在合併 {len(srt_files)} 個 SRT 檔案...")
+def merge_srts_to_text(srt_files, chunk_duration_seconds):
+    """依分段順序合併標準主字幕區塊，回傳合併後的 SRT 文字（不寫檔）。"""
     global_offset, entry_counter = timedelta(0), 1
     chunk_duration_td = timedelta(seconds=chunk_duration_seconds)
-    with open(final_srt_path, 'w', encoding='utf-8') as outfile:
-        sorted_srts = sorted(srt_files)
-        for i, srt_file in enumerate(sorted(sorted_srts)):
-            try:
-                with open(srt_file, 'r', encoding='utf-8') as infile:
-                    content = infile.read().strip()
-                    if not content:
-                        if i < len(sorted_srts) - 1: global_offset += chunk_duration_td
-                        continue
-                    for entry in content.split('\n\n'):
-                        if not entry.strip(): continue
-                        lines = entry.split('\n')
-                        if len(lines) < 2 or '-->' not in lines[1]: continue
-                        start_str, end_str = [t.strip() for t in lines[1].split('-->')]
-                        start_td, end_td = parse_time_v10(start_str), parse_time_v10(end_str)
-                        if start_td is None or end_td is None: continue
-                        adjusted_start, adjusted_end = start_td + global_offset, end_td + global_offset
-                        outfile.write(f"{entry_counter}\n{format_timedelta_v7(adjusted_start)} --> {format_timedelta_v7(adjusted_end)}\n" + '\n'.join(lines[2:]) + '\n\n')
-                        entry_counter += 1
-                if i < len(sorted_srts) - 1: global_offset += chunk_duration_td
-            except FileNotFoundError:
-                logging.warning(f"找不到要合併的 SRT 檔案: {srt_file}，將以空白時段取代。")
-                if i < len(sorted_srts) - 1: global_offset += chunk_duration_td
-            except Exception as e:
-                logging.error(f"合併 SRT '{os.path.basename(srt_file)}' 時發生錯誤: {e}")
-                if i < len(sorted_srts) - 1: global_offset += chunk_duration_td
+    output_lines = []
+    sorted_srts = sorted(srt_files)
+    for i, srt_file in enumerate(sorted_srts):
+        try:
+            with open(srt_file, 'r', encoding='utf-8') as infile:
+                content = infile.read().strip()
+                if not content:
+                    if i < len(sorted_srts) - 1: global_offset += chunk_duration_td
+                    continue
+                for entry in content.split('\n\n'):
+                    if not entry.strip(): continue
+                    lines = entry.split('\n')
+                    if len(lines) < 2 or '-->' not in lines[1]: continue
+                    start_str, end_str = [t.strip() for t in lines[1].split('-->')]
+                    start_td, end_td = parse_time_v10(start_str), parse_time_v10(end_str)
+                    if start_td is None or end_td is None: continue
+                    adjusted_start, adjusted_end = start_td + global_offset, end_td + global_offset
+                    output_lines.append(f"{entry_counter}\n{format_timedelta_v7(adjusted_start)} --> {format_timedelta_v7(adjusted_end)}\n" + '\n'.join(lines[2:]) + '\n')
+                    entry_counter += 1
+            if i < len(sorted_srts) - 1: global_offset += chunk_duration_td
+        except FileNotFoundError:
+            logging.warning(f"找不到要合併的 SRT 檔案: {srt_file}，將以空白時段取代。")
+            if i < len(sorted_srts) - 1: global_offset += chunk_duration_td
+        except Exception as e:
+            logging.error(f"合併 SRT '{os.path.basename(srt_file)}' 時發生錯誤: {e}")
+            if i < len(sorted_srts) - 1: global_offset += chunk_duration_td
+    if not output_lines:
+        return ""
+    return "\n".join(output_lines) + "\n"
+
+
+def merge_srts(srt_files, final_srt_path, chunk_duration_seconds):
+    logging.info(f"[STATUS] 正在合併 {len(srt_files)} 個 SRT 檔案...")
+    write_text_atomically(final_srt_path, merge_srts_to_text(srt_files, chunk_duration_seconds))
+
+
+def _export_final_subtitles(config, output_stem, canonical_text):
+    """以統一導出流程產生目前勾選的衍生字幕格式；同名檔冪等覆蓋。"""
+    output_dir = _resolve_output_dir(config)
+    formats = resolve_export_formats(config)
+    produced = export_canonical_subtitle(canonical_text, output_dir, output_stem, formats)
+    logging.info("最終字幕輸出: " + ", ".join(f"{fmt}={path}" for fmt, path in produced.items()))
+    return produced
+
+
+def _write_canonical_subtitle(config, output_stem, canonical_text):
+    """標準主字幕固定留在暫存目錄，作為斷點續傳與重新合併的依據。"""
+    temp_dir = getattr(config, 'temp_dir', None) or os.path.join(APP_PATH, "temp")
+    os.makedirs(temp_dir, exist_ok=True)
+    path = os.path.join(temp_dir, f"{output_stem}_canonical.srt")
+    write_text_atomically(path, canonical_text)
+    return path
+
+
+def _make_rate_limiter(config):
+    """批量佇列共用同一個 RPM 限速器；單檔任務自行建立。"""
+    limiter = getattr(config, 'rate_limiter', None)
+    if limiter is not None:
+        return limiter
+    return MinuteRateLimiter(getattr(config, 'rpm', 3))
 
 # CHANGED: 整個函式已更新
 def create_transcription_report(log_filepath, client, model_name, log_queue=None, output_dir=None):
@@ -874,6 +1140,7 @@ def create_transcription_report(log_filepath, client, model_name, log_queue=None
 def run_transcription_task(config, log_queue=None):
     exit_code = 0
     prompt_filepath = None
+    total_tokens_used, total_tokens_input, total_tokens_output = 0, 0, 0
 
     empty_lock = Lock()
     empty_consecutive = {"n": 0}
@@ -901,7 +1168,7 @@ def run_transcription_task(config, log_queue=None):
     try:
         file_basename = os.path.splitext(os.path.basename(config.input_file))[0]
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_filename = os.path.join(_ensure_logs_dir(), f"{file_basename}_日誌_{timestamp}.txt")
+        log_filename = os.path.join(_ensure_logs_dir(config), f"{file_basename}_日誌_{timestamp}.txt")
         setup_logging(log_filename, config.verbose, log_queue)
         reset_upload_copy_counter()
         logging.info("="*80 + f"\n開始執行任務: {datetime.now().strftime('%Y-%m-%d %H:%M%S')}\n版本: {os.path.basename(__file__)}\n處理檔案: {config.input_file}\n" + "="*80)
@@ -927,10 +1194,14 @@ def run_transcription_task(config, log_queue=None):
             if not all_chunk_srts:
                 logging.error(f"在 '{config.temp_dir}' 中找不到任何符合模式的 .srt 區塊檔案。")
                 raise SystemExit(1)
-            output_dir = _resolve_output_dir(config)
-            final_srt_path = get_safe_path(os.path.join(output_dir, f"{file_basename}.srt"))
-            merge_srts(all_chunk_srts, final_srt_path, config.chunk_duration)
-            logging.info(f"僅合併模式完成。最終 SRT 檔案位於: {final_srt_path}")
+            canonical_text = merge_srts_to_text(all_chunk_srts, config.chunk_duration)
+            if not canonical_text.strip():
+                logging.error("合併後的標準主字幕為空，無法導出。")
+                raise SystemExit(1)
+            output_stem = resolve_output_stem(file_basename, True)
+            canonical_path = _write_canonical_subtitle(config, output_stem, canonical_text)
+            _export_final_subtitles(config, output_stem, canonical_text)
+            logging.info(f"僅合併模式完成。標準主字幕: {canonical_path}")
             return 0
         client = None
         try:
@@ -957,7 +1228,7 @@ def run_transcription_task(config, log_queue=None):
                 all_tasks_were_skipped = False
                 to_process.append((i, chunk_mp3_path))
 
-            rate_limiter = MinuteRateLimiter(getattr(config, "rpm", 3))
+            rate_limiter = _make_rate_limiter(config)
             workers = max(1, getattr(config, "workers", 2))
 
             if to_process:
@@ -1017,9 +1288,14 @@ def run_transcription_task(config, log_queue=None):
                 logging.error("所有區塊轉錄均失敗或找不到有效的 SRT 檔案。任務中止。")
                 raise SystemExit(1)
             output_dir = _resolve_output_dir(config)
-            final_srt_path = get_safe_path(os.path.join(output_dir, f"{file_basename}.srt"))
-            merge_srts(all_chunk_srts, final_srt_path, config.chunk_duration)
-            logging.info(f"工作流程完成。最終 SRT 檔案位於: {final_srt_path}")
+            canonical_text = merge_srts_to_text(all_chunk_srts, config.chunk_duration)
+            if not canonical_text.strip():
+                logging.error("合併後的標準主字幕為空，無法導出。")
+                raise SystemExit(1)
+            output_stem = resolve_output_stem(file_basename, True)
+            canonical_path = _write_canonical_subtitle(config, output_stem, canonical_text)
+            _export_final_subtitles(config, output_stem, canonical_text)
+            logging.info(f"工作流程完成。標準主字幕: {canonical_path}")
         if config.enable_report:
             if transcription_was_performed:
                 create_transcription_report(log_filename, client, config.model_name, log_queue, output_dir=_resolve_output_dir(config))
@@ -1032,6 +1308,7 @@ def run_transcription_task(config, log_queue=None):
         exit_code = 1
         logging.error(f"任務發生未預期的嚴重錯誤: {e}", exc_info=True)
     finally:
+        config.last_task_tokens = (total_tokens_used, total_tokens_input, total_tokens_output)
         logging.info(f"任務執行完畢。退出碼: {exit_code}")
         if prompt_filepath and hasattr(config, 'keep_prompt_file') and not config.keep_prompt_file:
             try:
@@ -1069,9 +1346,8 @@ def adjust_srt_content_with_offset(content, offset_td):
     return adjusted_content
 
 
-def merge_absolute_srts(srt_files, final_srt_path):
-    """合併已經是原始影片絕對時間軸的 SRT。只重新編號，不再加 chunk offset。"""
-    logging.info(f"[STATUS] 正在合併 {len(srt_files)} 個絕對時間軸 SRT 檔案...")
+def merge_absolute_srts_to_text(srt_files):
+    """合併絕對時間軸 SRT，回傳合併後文字（不寫檔）。"""
     blocks = []
     for srt_file in srt_files:
         try:
@@ -1096,9 +1372,18 @@ def merge_absolute_srts(srt_files, final_srt_path):
             logging.error(f"合併 SRT '{os.path.basename(srt_file)}' 時發生錯誤: {e}")
 
     blocks.sort(key=lambda x: (x[0], x[1]))
-    with open(final_srt_path, 'w', encoding='utf-8') as outfile:
-        for idx, (start_td, end_td, text_lines) in enumerate(blocks, start=1):
-            outfile.write(f"{idx}\n{format_timedelta_v7(start_td)} --> {format_timedelta_v7(end_td)}\n{text_lines}\n\n")
+    if not blocks:
+        return ""
+    output = []
+    for idx, (start_td, end_td, text_lines) in enumerate(blocks, start=1):
+        output.append(f"{idx}\n{format_timedelta_v7(start_td)} --> {format_timedelta_v7(end_td)}\n{text_lines}\n")
+    return "\n".join(output)
+
+
+def merge_absolute_srts(srt_files, final_srt_path):
+    """合併已經是原始影片絕對時間軸的 SRT。只重新編號，不再加 chunk offset。"""
+    logging.info(f"[STATUS] 正在合併 {len(srt_files)} 個絕對時間軸 SRT 檔案...")
+    write_text_atomically(final_srt_path, merge_absolute_srts_to_text(srt_files))
     logging.info(f"絕對時間軸 SRT 合併完成：{final_srt_path}")
 
 
@@ -1186,7 +1471,7 @@ def _cleanup_expected_multi_files(config, file_basename, parsed_segments):
 
 
 def run_multi_partial_transcription_task(config, log_queue=None):
-    """依目前區段清單轉錄；清單若只有一筆整部影片，即等同整部轉錄但仍輸出 selected SRT。"""
+    """依目前區段清單轉錄；唯一且完整的整部區段使用來源 stem，其餘保留 _selected。"""
     exit_code = 0
     adjusted_srt_paths = []
     temp_audio_paths_for_cleanup = []
@@ -1195,7 +1480,7 @@ def run_multi_partial_transcription_task(config, log_queue=None):
     try:
         file_basename = os.path.splitext(os.path.basename(config.input_file))[0]
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_filename = os.path.join(_ensure_logs_dir(), f"{file_basename}_日誌_selected_{timestamp}.txt")
+        log_filename = os.path.join(_ensure_logs_dir(config), f"{file_basename}_日誌_selected_{timestamp}.txt")
         setup_logging(log_filename, config.verbose, log_queue)
         reset_upload_copy_counter()
         logging.info("="*80 + f"\n開始執行區段清單轉錄任務: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n版本: {os.path.basename(__file__)}\n原始檔案: {config.input_file}\n" + "="*80)
@@ -1207,15 +1492,15 @@ def run_multi_partial_transcription_task(config, log_queue=None):
             return 1
 
         parsed_segments = _normalize_multi_segments_for_backend(segments)
-        logging.info(f"[區段清單] 共 {len(parsed_segments)} 個區段。")
+        full_film = is_full_film_segment_set(config, parsed_segments)
+        output_stem = resolve_output_stem(file_basename, full_film)
+        logging.info(f"[區段清單] 共 {len(parsed_segments)} 個區段；輸出檔名基底: {output_stem}")
         logging.info("[Resume] 以每個小段的開始時間＋結束時間完整比對；檔名不再依賴 s001/p001。")
         for seg_order, (s, e, label, original_idx) in enumerate(parsed_segments, start=1):
             logging.info(f"[區段清單] {seg_order}: {format_timedelta_v7(s)} --> {format_timedelta_v7(e)} {label or ''}")
 
         # 僅重新合併：不呼叫 API，只使用目前區段清單對應的 *_absolute.srt
         if getattr(config, 'merge_only', False):
-            output_dir = _resolve_output_dir(config)
-            final_srt_path = get_safe_path(os.path.join(output_dir, f"{file_basename}_selected.srt"))
             expected_srts = _expected_multi_absolute_srts(config, file_basename, parsed_segments)
             existing_srts = [p for p in expected_srts if os.path.exists(p) and os.path.getsize(p) > 0]
             if not existing_srts:
@@ -1224,8 +1509,13 @@ def run_multi_partial_transcription_task(config, log_queue=None):
             missing = [os.path.basename(p) for p in expected_srts if p not in existing_srts]
             if missing:
                 logging.warning("以下目前區段清單對應的 absolute SRT 不存在，將略過：" + ", ".join(missing[:20]))
-            merge_absolute_srts(existing_srts, final_srt_path)
-            logging.info(f"僅重新合併完成。最終 SRT 檔案位於: {final_srt_path}")
+            canonical_text = merge_absolute_srts_to_text(existing_srts)
+            if not canonical_text.strip():
+                logging.error("合併後的標準主字幕為空，無法導出。")
+                return 1
+            canonical_path = _write_canonical_subtitle(config, output_stem, canonical_text)
+            _export_final_subtitles(config, output_stem, canonical_text)
+            logging.info(f"僅重新合併完成。標準主字幕: {canonical_path}")
             return 0
 
         if getattr(config, 'recreate', False):
@@ -1252,7 +1542,7 @@ def run_multi_partial_transcription_task(config, log_queue=None):
             logging.error(f"建立 API 用戶端失敗: {e}")
             return 1
 
-        rate_limiter = MinuteRateLimiter(getattr(config, 'rpm', 3))
+        rate_limiter = _make_rate_limiter(config)
         chunk_duration_seconds = max(1, int(getattr(config, 'chunk_duration', 600)))
         total_tokens_used, total_tokens_input, total_tokens_output = 0, 0, 0
         failed_parts = []
@@ -1353,10 +1643,13 @@ def run_multi_partial_transcription_task(config, log_queue=None):
             logging.error("沒有任何 SRT 成功生成或可恢復。任務中止。")
             return 1
 
-        output_dir = _resolve_output_dir(config)
-        final_srt_path = get_safe_path(os.path.join(output_dir, f"{file_basename}_selected.srt"))
-        merge_absolute_srts(adjusted_srt_paths, final_srt_path)
-        logging.info(f"區段清單工作流程完成。最終 SRT 檔案位於: {final_srt_path}")
+        canonical_text = merge_absolute_srts_to_text(adjusted_srt_paths)
+        if not canonical_text.strip():
+            logging.error("合併後的標準主字幕為空，無法導出。")
+            return 1
+        canonical_path = _write_canonical_subtitle(config, output_stem, canonical_text)
+        _export_final_subtitles(config, output_stem, canonical_text)
+        logging.info(f"區段清單工作流程完成。標準主字幕: {canonical_path}")
 
         if failed_parts:
             exit_code = 1
@@ -1364,7 +1657,7 @@ def run_multi_partial_transcription_task(config, log_queue=None):
 
         if getattr(config, 'enable_report', False):
             if transcription_was_performed:
-                create_transcription_report(log_filename, client, config.model_name, log_queue, output_dir=output_dir)
+                create_transcription_report(log_filename, client, config.model_name, log_queue, output_dir=_resolve_output_dir(config))
             else:
                 logging.info("沒有執行新的轉錄，跳過 SRT轉錄情況報告的生成。")
 
@@ -1398,7 +1691,7 @@ def run_partial_transcription_task(config, log_queue=None):
     try:
         file_basename = os.path.splitext(os.path.basename(config.input_file))[0]
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_filename = os.path.join(_ensure_logs_dir(), f"{file_basename}_日誌_partial_{timestamp}.txt")
+        log_filename = os.path.join(_ensure_logs_dir(config), f"{file_basename}_日誌_partial_{timestamp}.txt")
         setup_logging(log_filename, config.verbose, log_queue)
         reset_upload_copy_counter()
         
@@ -1475,14 +1768,10 @@ def run_partial_transcription_task(config, log_queue=None):
         adjusted_content = adjust_srt_content_with_offset(content, start_td)
 
         # 儲存校正後的 SRT 檔案
-        output_dir = _resolve_output_dir(config)
-        final_srt_filename = f"{file_basename}_partial_{time_str_for_filename}.srt"
-        final_srt_path = get_safe_path(os.path.join(output_dir, final_srt_filename))
-        
-        with open(final_srt_path, 'w', encoding='utf-8') as f:
-            f.write(adjusted_content)
-        
-        logging.info(f"時間軸校正完成！最終局部 SRT 檔案儲存於: {final_srt_path}")
+        output_stem = f"{file_basename}_partial_{time_str_for_filename}"
+        canonical_path = _write_canonical_subtitle(config, output_stem, adjusted_content)
+        _export_final_subtitles(config, output_stem, adjusted_content)
+        logging.info(f"時間軸校正完成！標準主字幕: {canonical_path}")
 
     except Exception as e:
         exit_code = 1
@@ -1512,6 +1801,171 @@ def run_summarize_only_task(config, log_queue=None):
     finally:
         return exit_code
 
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _walk_srt_files(root, recursive):
+    for current, dirs, names in os.walk(root):
+        dirs.sort()
+        for name in sorted(names):
+            if name.lower().endswith(".srt"):
+                yield os.path.join(current, name)
+        if not recursive:
+            dirs[:] = []
+
+
+def convert_srt_files(inputs, export_formats, output_dir=None, recursive=False):
+    """離線把既有 SRT 轉為衍生字幕格式，不需要 API Key 或 FFmpeg。
+
+    回傳 (success_count, failures)，failures 為 (來源, 錯誤訊息) 清單。
+    資料夾預設只掃描第一層，recursive=True 才深入子資料夾；只處理 .srt。
+    """
+    formats = normalize_export_formats(export_formats)
+    sources = []
+    seen = set()
+    failures = []
+
+    def _add_source(path):
+        key = _path_key(path)
+        if key in seen:
+            return
+        seen.add(key)
+        sources.append(path)
+
+    for entry in inputs or []:
+        if not entry:
+            continue
+        if os.path.isdir(entry):
+            for path in _walk_srt_files(entry, bool(recursive)):
+                _add_source(path)
+        elif os.path.isfile(entry):
+            if not entry.lower().endswith(".srt"):
+                failures.append((entry, "不支援的檔案格式（僅接受 .srt）"))
+                continue
+            _add_source(entry)
+        else:
+            failures.append((entry, "找不到檔案或資料夾"))
+
+    success_count = 0
+    for source in sources:
+        try:
+            stem = os.path.splitext(os.path.basename(source))[0]
+            target_dir = output_dir or os.path.dirname(os.path.abspath(source))
+            export_canonical_subtitle(source, target_dir, stem, formats)
+            success_count += 1
+        except Exception as exc:
+            failures.append((source, str(exc)))
+    return success_count, failures
+
+
+def collect_batch_input_files(inputs, recursive=False):
+    """展開檔案／資料夾為批量佇列檔案清單；去重保序，只留支援的影音副檔名。"""
+    files = []
+    seen = set()
+
+    def _add(path):
+        if os.path.splitext(path)[1].lower() not in SUPPORTED_MEDIA_EXTENSIONS:
+            return
+        key = _path_key(path)
+        if key in seen:
+            return
+        seen.add(key)
+        files.append(os.path.normpath(path))
+
+    for entry in inputs or []:
+        if not entry:
+            continue
+        if os.path.isdir(entry):
+            for current, dirs, names in os.walk(entry):
+                dirs.sort()
+                for name in sorted(names):
+                    _add(os.path.join(current, name))
+                if not recursive:
+                    dirs[:] = []
+        elif os.path.isfile(entry):
+            _add(entry)
+    return files
+
+
+def _batch_temp_dir(base_temp_dir, source_path):
+    """以規範化來源路徑隔離同名檔的暫存，續傳互不誤用。"""
+    digest = hashlib.sha1(_path_key(source_path).encode("utf-8")).hexdigest()[:12]
+    stem = re.sub(r"[^\w\-]+", "_", os.path.splitext(os.path.basename(source_path))[0])[:40].strip("_")
+    stem = stem or "source"
+    return os.path.join(base_temp_dir or os.path.join(APP_PATH, "temp"), f"{stem}_{digest}")
+
+
+def _emit_batch_status(log_queue, index, total, path, state):
+    line = f"[BATCH_STATUS] index={index} total={total} state={state} file={path}"
+    if log_queue is not None:
+        log_queue.put(line)
+    else:
+        print(line)
+
+
+def run_batch_transcription_task(config, log_queue=None):
+    """串行批量佇列：逐檔轉錄，共用 RPM 限速器與設定，單檔失敗不中斷。"""
+    inputs = list(getattr(config, "input_files", None) or [])
+    files = collect_batch_input_files(inputs, recursive=bool(getattr(config, "recursive", False)))
+    if not files:
+        summary = "[BATCH_SUMMARY] total=0 succeeded=0 failed=0 elapsed_seconds=0.00 tokens_total=0 tokens_input=0 tokens_output=0"
+        logging.error("批量佇列沒有可處理的影音檔案。")
+        if log_queue is not None:
+            log_queue.put(summary)
+        else:
+            print(summary)
+        return 1
+
+    total = len(files)
+    base_temp_dir = getattr(config, "temp_dir", None) or os.path.join(APP_PATH, "temp")
+    rate_limiter = _make_rate_limiter(config)
+    started = time.time()
+    succeeded = 0
+    failures = []
+    tokens_total = tokens_input = tokens_output = 0
+
+    for index, source in enumerate(files, start=1):
+        child = SimpleNamespace(**vars(config))
+        child.input_file = source
+        child.input_files = None
+        child.temp_dir = _batch_temp_dir(base_temp_dir, source)
+        child.rate_limiter = rate_limiter
+        child.last_task_tokens = (0, 0, 0)
+        _emit_batch_status(log_queue, index, total, source, "transcribing")
+        try:
+            exit_code = run_transcription_task(child, log_queue)
+        except Exception as exc:
+            logging.error(f"[BATCH] 處理檔案時發生未預期例外: {source} ({exc})", exc_info=True)
+            exit_code = 1
+
+        tokens = getattr(child, "last_task_tokens", (0, 0, 0)) or (0, 0, 0)
+        tokens_total += tokens[0]
+        tokens_input += tokens[1]
+        tokens_output += tokens[2]
+
+        if exit_code == 0:
+            succeeded += 1
+            _emit_batch_status(log_queue, index, total, source, "completed")
+        else:
+            failures.append((source, f"exit_code={exit_code}"))
+            _emit_batch_status(log_queue, index, total, source, "failed")
+
+    elapsed = time.time() - started
+    summary = (
+        f"[BATCH_SUMMARY] total={total} succeeded={succeeded} failed={len(failures)} "
+        f"elapsed_seconds={elapsed:.2f} tokens_total={tokens_total} "
+        f"tokens_input={tokens_input} tokens_output={tokens_output}"
+    )
+    if log_queue is not None:
+        log_queue.put(summary)
+    else:
+        print(summary)
+    for source, reason in failures:
+        logging.error(f"[BATCH_FAILURE] file={source} reason={reason}")
+    return 0 if not failures else 1
+
+
 def main_cli():
     force_utf8_encoding()
     start_time = time.time()
@@ -1522,6 +1976,7 @@ def main_cli():
     parser.add_argument("--ffmpeg_path", help="FFmpeg 執行檔的完整路徑。")
     parser.add_argument("--temp_dir", default=os.path.join(APP_PATH, "temp"), help="儲存臨時音訊區塊和 SRT 檔案的目錄。")
     parser.add_argument("--output_dir", default=None, help="SRT 與報告的輸出目錄，留空則輸出到輸入檔案同目錄。")
+    parser.add_argument("--export_formats", default=None, help="輸出字幕格式（逗號分隔）：srt, lrc, vtt；一般任務預設 srt，離線轉換預設 lrc,vtt。")
     parser.add_argument("--api_key", help="您的 API 金鑰。")
     parser.add_argument("--custom_base_url", default=None, help="自訂中轉節點 base URL（vertex-ai 模式）。")
     parser.add_argument("--model_name", default="models/gemini-2.5-pro", help="要使用的 Gemini 模型名稱。")
@@ -1561,6 +2016,12 @@ def main_cli():
     parser.add_argument("--summarize_only", action='store_true', help="僅重新生成 AI 報告。需要提供 --log_file。")
     parser.add_argument("--log_file", help="用於生成 AI 報告的日誌檔案路徑。")
 
+    # --- 離線轉換與批量佇列 ---
+    parser.add_argument("--convert_srt", nargs='+', help="離線將既有 SRT 轉換為衍生格式；可混合檔案與資料夾，不需要 API Key/FFmpeg。")
+    parser.add_argument("--files", nargs='+', help="批量佇列的影音檔案清單（逐檔串行轉錄）。")
+    parser.add_argument("--input_dir", help="批量佇列的來源資料夾。")
+    parser.add_argument("--recursive", action='store_true', help="資料夾掃描時包含子資料夾（批量佇列與離線轉換皆適用）。")
+
     args = parser.parse_args()
     config = SimpleNamespace(**vars(args))
 
@@ -1573,7 +2034,41 @@ def main_cli():
 
     # --- 根據模式執行對應的任務 ---
     exit_code = 0
-    if config.summarize_only:
+    if config.convert_srt:
+        convert_formats = config.export_formats or "lrc,vtt"
+        try:
+            success_count, failures = convert_srt_files(
+                config.convert_srt, convert_formats,
+                output_dir=config.output_dir, recursive=config.recursive,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        for source, error in failures:
+            print(f"[CONVERT_FAIL] {source}: {error}")
+        print(f"[CONVERT_SUMMARY] 成功 {success_count}，失敗 {len(failures)}")
+        exit_code = 0 if success_count > 0 and not failures else 1
+    elif config.files or config.input_dir:
+        inputs = list(config.files or [])
+        if config.input_dir:
+            inputs.append(config.input_dir)
+        config.input_files = collect_batch_input_files(inputs, recursive=config.recursive)
+        if config.output_dir:
+            output_stems = {}
+            for source in config.input_files:
+                stem = os.path.splitext(os.path.basename(source))[0].casefold()
+                output_stems.setdefault(stem, []).append(source)
+            for stem, sources in output_stems.items():
+                if len(sources) > 1:
+                    logging.warning(
+                        f"[BATCH_OUTPUT_COLLISION] 輸出目錄中同 stem 檔案將互相覆蓋 ({stem}): "
+                        + ", ".join(sources)
+                    )
+        if not config.input_files:
+            print("錯誤: 批量佇列沒有可處理的影音檔案。")
+            exit_code = 1
+        else:
+            exit_code = run_batch_transcription_task(config)
+    elif config.summarize_only:
         if not config.log_file or not os.path.exists(config.log_file):
             sys.exit("錯誤: 使用 --summarize_only 模式時，必須提供一個有效的 --log_file 路徑。")
         exit_code = run_summarize_only_task(config)
