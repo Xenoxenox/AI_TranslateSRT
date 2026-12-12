@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '發行版本號（例如 v3.0.0；標籤觸發時自動取 tag 名稱）'
+        description: '發行版本號（例如 v3.1.0；標籤觸發時自動取 tag 名稱）'
         required: false
-        default: 'v3.0.0'
+        default: 'v3.1.0'
       publish_release:
         description: '手動觸發時是否同步建立/更新 GitHub Release'
         type: boolean
@@ -53,7 +53,7 @@ jobs:
           } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
             $version = $env:INPUT_VERSION.Trim()
           } else {
-            $version = 'v3.0.0'
+            $version = 'v3.1.0'
           }
 
           if ($version -notmatch '^[A-Za-z0-9._-]+$') {
@@ -237,6 +237,8 @@ jobs:
 
           基於 [suyanali/AI_TranslateSRT](https://github.com/suyanali/AI_TranslateSRT) `v3.0` 升級並保留本分支全部增強特性：
 
+          - **上游模型自動獲取（v3.1.0）**：填入 API Key（或切換自訂端點）後自動防抖拉取上游可用模型清單供下拉選用，支援手動刷新與手填。
+          - **強制中止任務與設定即時保存（v3.1.0）**：新增「中止任務」按鈕立即終止後端程序樹（無需等待重試倒數或網路超時，保留已完成分段供恢復）；修改輸出目錄等設定即時原子寫入 `config.json` 防強退遺失。
           - **多區段轉錄與時間範圍 Resume（v3.0）**：支援自由挑選多個時段轉錄合併（`_selected.srt`）與小段中斷恢復。
           - **安全短檔名上傳（v3.0）**：官方 API 上傳自動建立 `up-000001.mp3` 短英文副本並於完成後清除。
           - **自訂 Vertex AI 相容端點**：支援 `--custom_base_url` 與內聯音訊發送。
@@ -249,7 +251,7 @@ jobs:
           1. 下載 `{zip_name}` 並解壓。
           2. 確認 `{exe_name}` 與 `ffmpeg.exe` **位於同一資料夾**（缺一不可）。
           3. 雙擊 `{exe_name}` 啟動。
-          4. 首次啟動時在介面填入你自己的 Gemini API Key；關閉時程式會自動在同目錄生成 `config.json` 保存設定。
+          4. 首次啟動時在介面填入你自己的 Gemini API Key；程式會自動保存設定於同目錄 `config.json`。
 
           > 發行包**不含** `config.json`，請使用你自己的 API Key。
           > SHA256 (`{zip_name}`): `{digest}`

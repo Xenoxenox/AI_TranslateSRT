@@ -46,7 +46,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name=os.environ.get('AI_TRANSLATE_EXE_NAME') or 'AI_TranslateSRT_v3.0.0',
+    name=os.environ.get('AI_TRANSLATE_EXE_NAME') or 'AI_TranslateSRT_v3.1.0',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
