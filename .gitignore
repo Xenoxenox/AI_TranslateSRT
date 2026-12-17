@@ -5,10 +5,13 @@ Thumbs.db
 .idea/
 
 # Env
-.env*
+.env
+.env.*
+!.env.example
 
 # Virtual environments
 .venv/
+venv/
 
 # Agents
 .claude/
@@ -17,6 +20,7 @@ Thumbs.db
 # Python-generated files
 __pycache__/
 *.py[oc]
+*.pyo
 build/
 dist/
 wheels/

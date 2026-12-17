@@ -53,7 +53,7 @@ python transcribe_pro_v5_branch_04_branch_79.py --file video.mp4 --ffmpeg_path f
 ## 基本操作流程
 
 1. **選擇來源檔案**：挑選影片或音訊後，下方「區段清單」會自動加入整部影片時長。
-2. **執行參數設定**：填入 API Key（或使用環境變數 `GEMINI_API_KEY` / `GOOGLE_API_KEY`）後，程式會自動從上游拉取可用模型列表供下拉選用（亦可點「刷新」重新獲取或手動輸入，建議 `models/gemini-2.5-pro` 或 `models/gemini-2.5-flash`），按需設定輸出目錄、分段秒數與 RPM。
+2. **執行參數設定**：填入 API Key（或使用環境變數 `GEMINI_API_KEY` / `GOOGLE_API_KEY`）後，程式會自動從上游拉取可用模型列表供下拉選用（亦可點「刷新」重新獲取或手動輸入，建議 `models/gemini-4-hydrogen` 或 `models/gemini-4-neon`；`gemini-4-hydrogen` 近期壅塞嚴重，付費 `gemini-4-neon` 更佳），按需設定輸出目錄、分段秒數與 RPM。
    - 若勾選 **「使用自訂端點」**，請填入 Vertex AI 相容 Base URL（如 `https://example.com/api/vertex-ai`）。
 3. **設定轉錄與翻譯規則**：可套用場景預設，或在「進階設定」指定目標語言、單行字數與專有名詞術語表。
    - 請勿刪除主要規則大括號 `{}` 內的佔位符（`{language}`、`{max_chars}`、`{fifth_priority}`、`{sixth_priority}`、`{seventh_priority}`、`{final_instruction}`）。
@@ -81,6 +81,5 @@ python transcribe_pro_v5_branch_04_branch_79.py --file video.mp4 --ffmpeg_path f
 
 ## 開發備註
 
-- `project_old/` 為歷史版本歸檔，請勿修改。
 - GUI 透過 `multiprocessing.Process` 執行後端，`process_wrapper` 與 `multiprocessing.freeze_support()` 為 PyInstaller 單檔打包前提。
 - 詳細 SRT 校正規則與進階說明請見 [SRT_correction_rules.md](detailed_instruction_manual/SRT_correction_rules.md) 與 [GUI_advanced.md](detailed_instruction_manual/GUI_advanced.md)。
