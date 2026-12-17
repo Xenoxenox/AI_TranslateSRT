@@ -43,6 +43,7 @@ except ModuleNotFoundError:
     tk.TOP = "top"
     tk.X = "x"
     tk.BOTH = "both"
+    tk.END = "end"
     sys.modules.update({
         "tkinter": tk,
         "tkinter.ttk": ttk,
@@ -355,6 +356,78 @@ class PreflightTests(unittest.TestCase):
         app._start_transcription(summarize_only=True, log_file_to_summarize="report.log")
         app._run_process.assert_called_once_with(mock.sentinel.summary_config, is_summary_task=True)
         self.info.assert_not_called()
+
+
+class PromptSettingsTests(unittest.TestCase):
+    def _app(self):
+        app = object.__new__(gui.TranscriptionApp)
+        for field in (
+            "api_key", "model_name", "use_custom_endpoint", "custom_base_url", "chunk_duration",
+            "temp_dir", "output_dir", "correction_threshold", "overlap_tolerance", "truncation_threshold",
+            "workers", "rpm", "empty_abort_threshold", "language", "max_chars", "enable_report", "keep_prompt",
+            "keep_partial_audio", "app_mode", "batch_recursive", "batch_resume", "lookup_chunk_duration",
+        ):
+            setattr(app, f"{field}_var", _Var(""))
+        app.export_format_vars = {fmt: _Var(False) for fmt in gui.EXPORT_FORMATS}
+        app.main_rules_text = mock.Mock()
+        app.main_rules_text.get.side_effect = lambda *_: app.main_rules_text.insert.call_args.args[1]
+        app.terms_tree = mock.Mock()
+        app.terms_tree.get_children.return_value = ()
+        app._last_task_snapshot = None
+        app._save_config_after_id = None
+        app._loading_settings = False
+        app.settings_changed = False
+        app.is_closing = False
+        app.master = mock.Mock()
+        app.log = mock.Mock()
+        app._set_ui_state = mock.Mock()
+        app._schedule_auto_fetch_models = mock.Mock()
+        return app
+
+    def test_legacy_scene_key_is_ignored_at_startup_and_import_and_dropped_on_save(self):
+        custom_prompt = "譯成 {language}，每行最多 {max_chars} 字。\n{fifth_priority}\n{seventh_priority}\n{final_instruction}"
+        legacy = {"scene_preset": "ASMR日译中", "main_rules": custom_prompt, "language": "日本語", "max_chars": "23"}
+        for startup in (True, False):
+            with self.subTest(startup=startup), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "config.json")
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(legacy, handle)
+                app = self._app()
+                with mock.patch.object(gui, "CONFIG_FILE", path), \
+                        mock.patch.object(gui.filedialog, "askopenfilename", return_value=path, create=True), \
+                        mock.patch.object(gui.messagebox, "askyesno", return_value=True, create=True) as confirm, \
+                        mock.patch.object(gui.messagebox, "showerror", create=True,
+                                          side_effect=AssertionError("unexpected settings error")):
+                    if startup:
+                        app._load_settings_on_startup()
+                        self.assertTrue(app._save_config_file(silent=True))
+                    else:
+                        app._import_settings()
+                self.assertEqual([call.args[0] for call in confirm.call_args_list], ["載入設定"] if startup else [])
+                with open(path, encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                self.assertNotIn("scene_preset", saved)
+                self.assertEqual(saved["main_rules"], custom_prompt)
+                full_prompt = app._build_full_prompt()
+                self.assertIn("譯成 日本語，每行最多 23 字。", full_prompt)
+                self.assertIn("第五優先：只記錄無可爭議的人類語音", full_prompt)
+                self.assertIn("第七優先：專注轉錄內容", full_prompt)
+                self.assertIn("開始進行轉錄並生成符合規範的日本語 SRT 檔案", full_prompt)
+                self.assertNotIn("Unicode U+3040-U+30FF", full_prompt)
+                self.assertFalse(any("失敗" in call.args[0] for call in app.log.call_args_list))
+
+    def test_restore_default_prompt_respects_confirmation_and_keeps_other_settings(self):
+        app = self._app()
+        app.language_var.set("日本語")
+        app.max_chars_var.set("23")
+        app.main_rules_text.insert(gui.tk.END, "自訂文案")
+        with mock.patch.object(gui.messagebox, "askyesno", create=True, side_effect=(False, True)):
+            app._restore_default_prompt()
+            self.assertEqual(app.main_rules_text.get(), "自訂文案")
+            app._restore_default_prompt()
+        self.assertEqual(app.main_rules_text.get(), gui.DEFAULT_PROMPT_TEMPLATE.strip())
+        self.assertEqual((app.language_var.get(), app.max_chars_var.get()), ("日本語", "23"))
+        self.assertTrue(app.settings_changed)
 
 
 class TaskSnapshotTests(unittest.TestCase):
