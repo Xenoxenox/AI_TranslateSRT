@@ -689,9 +689,8 @@ class _PreflightIssue(NamedTuple):
 class TranscriptionApp:
     def __init__(self, master):
         self.master = master
-        self.ffmpeg_path = None
+        self.ffmpeg_path = get_ffmpeg_path()
         self.is_closing = False
-        self._check_dependencies()
         self.master.title(f"AI 字幕轉錄工具 v2.93 (核心: {CORE_SCRIPT_NAME})")
         self.master.geometry("960x960")
         self.master.minsize(820, 600)
@@ -766,12 +765,13 @@ class TranscriptionApp:
         style.configure("Stop.TButton", padding=6, relief="flat", foreground="#b00020", font=(self.preferred_font, 10, "bold"))
         style.configure("Link.TButton", foreground="#145ca3", padding=2, font=(self.preferred_font, 10, "underline"))
 
-    def _check_dependencies(self):
-        self.ffmpeg_path = get_ffmpeg_path()
+    def _require_ffmpeg(self):
         if not self.ffmpeg_path:
-            messagebox.showerror("缺少依賴項", "找不到 ffmpeg.exe！請將其放置在程式目錄下，或確保其路徑在系統環境變數 PATH 中。\n程式將在 3 秒後關閉。" )
-            self.master.after(3000, self.master.destroy)
-            return
+            self.ffmpeg_path = get_ffmpeg_path()
+        if self.ffmpeg_path:
+            return True
+        messagebox.showerror("缺少依賴項", "找不到 FFmpeg。請將 ffmpeg.exe 放在程式目錄，或將 FFmpeg 加入 PATH。")
+        return False
 
     # --- NEW: 反查工具的計算邏輯 ---
     def _calculate_chunk_number(self):
@@ -782,7 +782,7 @@ class TranscriptionApp:
             chunk_duration_str = self.lookup_chunk_duration_var.get()
 
             if not chunk_duration_str.isdigit() or int(chunk_duration_str) <= 0:
-                messagebox.showerror("輸入錯誤", "分段時長必須是一個大於 0 的數字。")
+                messagebox.showerror("輸入錯誤", "分段時長必須是一個大於 0 的數字。", parent=self.toolbox_window)
                 return
 
             chunk_duration = int(chunk_duration_str)
@@ -825,10 +825,10 @@ class TranscriptionApp:
             self.log(f"[反查工具] 時間點 {time_str} 位於檔案: {filename}")
 
         except ValueError as ve:
-            messagebox.showerror("格式錯誤", f"無法計算，請檢查輸入：\n{ve}")
+            messagebox.showerror("格式錯誤", f"無法計算，請檢查輸入：\n{ve}", parent=self.toolbox_window)
             self.lookup_result_var.set("結果: 輸入格式錯誤")
         except Exception as e:
-            messagebox.showerror("計算失敗", f"發生未預期的錯誤：\n{e}")
+            messagebox.showerror("計算失敗", f"發生未預期的錯誤：\n{e}", parent=self.toolbox_window)
             self.lookup_result_var.set("結果: 計算失敗")
     # --- END NEW ---
     
@@ -1205,6 +1205,19 @@ class TranscriptionApp:
 
         self._task_inputs.append(self.conversion_browse_button)
 
+        menu = tk.Menu(self.master)
+        tools = tk.Menu(menu, tearoff=False)
+        tools.add_command(label="反查工具", command=lambda: self._open_toolbox(tab_lookup, self.lookup_time_entry))
+        tools.add_command(label="字幕格式轉換", command=lambda: self._open_toolbox(tab_convert, self.conversion_add_files_button))
+        menu.add_cascade(label="工具箱", menu=tools)
+        self.master.configure(menu=menu)
+
+    def _open_toolbox(self, tab, initial_focus):
+        self.toolbox_notebook.select(tab)
+        self.toolbox_window.deiconify()
+        self.toolbox_window.lift()
+        initial_focus.focus_set()
+
     def _create_settings_page(self):
         self.settings_window = tk.Toplevel(self.master)
         self.settings_window.withdraw()
@@ -1346,7 +1359,7 @@ class TranscriptionApp:
 
     def _set_default_full_segment_from_file(self):
         """選檔後自動把整部影片加入區段清單，整部轉錄與局部轉錄共用同一流程。"""
-        if not self.full_file_path or not os.path.exists(self.full_file_path):
+        if not self.ffmpeg_path or not self.full_file_path or not os.path.exists(self.full_file_path):
             return
         try:
             duration = backend_task.get_media_duration(self.full_file_path, self.ffmpeg_path)
@@ -1657,7 +1670,8 @@ class TranscriptionApp:
         config.chunk_duration = int(self.chunk_duration_var.get()); config.temp_dir = os.path.normpath(self.temp_dir_var.get())
         output_dir = self.output_dir_var.get().strip()
         config.output_dir = os.path.normpath(output_dir) if output_dir else None
-        config.ffmpeg_path = os.path.normpath(self.ffmpeg_path); config.correction_threshold = int(self.correction_threshold_var.get())
+        config.ffmpeg_path = os.path.normpath(self.ffmpeg_path) if self.ffmpeg_path else None
+        config.correction_threshold = int(self.correction_threshold_var.get())
         config.overlap_tolerance = float(self.overlap_tolerance_var.get()); config.truncation_threshold = int(self.truncation_threshold_var.get())
         config.workers = int(self.workers_var.get()); config.rpm = int(self.rpm_var.get())
         config.empty_abort_threshold = int(self.empty_abort_threshold_var.get())
@@ -1773,7 +1787,8 @@ class TranscriptionApp:
 
     def _conversion_add_files(self):
         paths = filedialog.askopenfilenames(
-            title="加入 SRT 檔案", filetypes=[("SRT 字幕", "*.srt"), ("所有檔案", "*.*")]
+            parent=self.toolbox_window, title="加入 SRT 檔案",
+            filetypes=[("SRT 字幕", "*.srt"), ("所有檔案", "*.*")],
         )
         if paths:
             self.conversion_inputs = list(dict.fromkeys(
@@ -1782,7 +1797,7 @@ class TranscriptionApp:
             self._conversion_refresh_view()
 
     def _conversion_add_folder(self):
-        folder = filedialog.askdirectory(title="掃描 SRT 資料夾")
+        folder = filedialog.askdirectory(parent=self.toolbox_window, title="掃描 SRT 資料夾")
         if folder:
             paths = collect_srt_files([folder], recursive=self.conversion_recursive_var.get())
             self.conversion_inputs = list(dict.fromkeys(self.conversion_inputs + paths))
@@ -1804,10 +1819,10 @@ class TranscriptionApp:
             return
         formats = [fmt for fmt, var in (("lrc", self.conversion_lrc_var), ("vtt", self.conversion_vtt_var)) if var.get()]
         if not self.conversion_inputs:
-            messagebox.showinfo("尚未選擇字幕", "請先加入 SRT 檔案或資料夾。")
+            messagebox.showinfo("尚未選擇字幕", "請先加入 SRT 檔案或資料夾。", parent=self.toolbox_window)
             return
         if not formats:
-            messagebox.showinfo("尚未選擇格式", "請至少選擇一種衍生字幕格式。")
+            messagebox.showinfo("尚未選擇格式", "請至少選擇一種衍生字幕格式。", parent=self.toolbox_window)
             return
         output_dir = self.output_dir_var.get().strip() or None
         self._conversion_running = True
@@ -1886,7 +1901,7 @@ class TranscriptionApp:
         )
         if issue is None:
             self._clear_preflight_issue()
-            return True
+            return kind == "summary" or self._require_ffmpeg()
         self._cancel_model_fetch()
         self._show_preflight_issue(issue)
         return False

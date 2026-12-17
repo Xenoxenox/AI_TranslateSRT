@@ -240,6 +240,7 @@ class PreflightTests(unittest.TestCase):
         app.batch_model = gui.BatchQueueModel([__file__])
         app.is_running = False
         app.is_closing = False
+        app.ffmpeg_path = "ffmpeg"
         app.api_key_var = _Var("test-key-123")
         app.model_name_var = _Var("gemini-2.5-pro")
         app.use_custom_endpoint_var = _Var(False)
@@ -448,6 +449,18 @@ class PreflightTests(unittest.TestCase):
                     else:
                         self.assertEqual(call.kwargs, {"is_multi_task": True})
                         self.assertEqual(call.args[0].input_file, expected[0])
+        self._assert_no_requests()
+
+    def test_missing_ffmpeg_blocks_transcription_without_closing_the_gui(self):
+        app = self._app()
+        app.ffmpeg_path = None
+        with mock.patch.object(gui, "get_ffmpeg_path", return_value=None), \
+                mock.patch.object(gui.messagebox, "showerror", create=True) as error:
+            app._start_transcription()
+        self.assertIn("找不到 FFmpeg", error.call_args.args[1])
+        self.assertFalse(app.is_running)
+        app.master.after.assert_not_called()
+        app.master.destroy.assert_not_called()
         self._assert_no_requests()
 
     def test_merge_skips_connection_checks_and_summary_skips_source_and_language(self):
@@ -682,7 +695,7 @@ class TaskSnapshotTests(unittest.TestCase):
             with open(media, "wb"):
                 pass
             with mock.patch.object(gui, "CONFIG_FILE", settings_path), \
-                    mock.patch.object(gui.TranscriptionApp, "_check_dependencies"), \
+                    mock.patch.object(gui, "get_ffmpeg_path", return_value="ffmpeg"), \
                     mock.patch.object(gui.TranscriptionApp, "_schedule_auto_fetch_models"), \
                     mock.patch.object(gui.multiprocessing, "Process"), \
                     mock.patch.object(gui.threading, "Thread"), \
@@ -690,7 +703,6 @@ class TaskSnapshotTests(unittest.TestCase):
                     mock.patch.object(gui.messagebox, "showerror", side_effect=AssertionError("unexpected error dialog")), \
                     mock.patch.object(gui.messagebox, "askyesno", side_effect=AssertionError("unexpected confirmation")):
                 app = gui.TranscriptionApp(root)
-                app.ffmpeg_path = "ffmpeg"
                 app.batch_model.add_paths([media])
                 app._refresh_source_view()
                 app.temp_dir_var.set(os.path.join(tmp, "舊暫存"))
