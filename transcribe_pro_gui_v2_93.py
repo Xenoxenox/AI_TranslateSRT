@@ -691,6 +691,7 @@ class TranscriptionApp:
         self._model_fetch_after_id = None
         self._model_fetch_seq = 0
         self._model_catalogue = None
+        self._model_source_url = None
         self._preflight_feedback = None
         self._save_config_after_id = None
         self._loading_settings = False
@@ -1420,9 +1421,9 @@ class TranscriptionApp:
             if not silent:
                 self.log(f"設定已變更，自動保存於 {CONFIG_FILE}")
             return True
-        except Exception as e:
-            if not silent:
-                self.log(f"自動儲存設定檔失敗: {e}")
+        except OSError as e:
+            self.log(f"無法寫入設定檔，本次變更尚未儲存。程式可繼續使用：{e}")
+            messagebox.showwarning("設定儲存失敗", f"無法寫入設定檔：{e}\n程式仍可繼續使用，但本次設定不會保留。")
             return False
 
     def _bind_settings_changes(self):
@@ -1448,11 +1449,17 @@ class TranscriptionApp:
     def _schedule_auto_fetch_models(self, *args, delay_ms=700):
         if self.is_closing:
             return
+        connection = self._connection_settings()
+        source_changed = self._model_source_url != connection[1]
+        self._model_source_url = connection[1]
+        if source_changed and not self._loading_settings:
+            self.model_name_var.set("")
         self._cancel_model_fetch()
-        if self._model_catalogue and self._model_catalogue[0] != self._connection_settings():
+        if self._model_catalogue and self._model_catalogue[0] != connection:
             self._model_catalogue = None
             self.model_name_entry.configure(values=())
-        self._model_fetch_after_id = self.master.after(delay_ms, self._trigger_fetch_models)
+        if not self._loading_settings:
+            self._model_fetch_after_id = self.master.after(delay_ms, self._trigger_fetch_models)
 
     def _cancel_model_fetch(self):
         if self._model_fetch_after_id is not None:
@@ -2770,69 +2777,70 @@ class TranscriptionApp:
             if added_count > 0: self._set_settings_changed()
             messagebox.showinfo("匯入完成", f"成功加入 {added_count} 組新術語。\n因重複而跳過 {skipped_count} 組術語。" )
 
+    # ADR: docs/adr/0001-preference-sets-per-provider.md
     def _load_settings_on_startup(self):
-        if not os.path.exists(CONFIG_FILE):
-            self.log(f"首次啟動，建立預設設定檔: {CONFIG_FILE}")
-            self.on_closing(ask_confirm=False, save_only=True)
-            self.settings_changed = False
-            self._ensure_parameter_entries_editable()
-            self._schedule_auto_fetch_models(delay_ms=200)
-            return
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8-sig") as handle:
                 data = json.load(handle)
             if not isinstance(data, dict):
                 raise ValueError("設定檔必須是 JSON 物件")
-            path = data.get("last_task_snapshot")
-            self._last_task_snapshot = path if isinstance(path, str) else None
+        except FileNotFoundError:
+            self._save_config_file(silent=True)
+            data = None
         except (OSError, ValueError) as exc:
             self.log(f"自動載入設定檔失敗：{exc}")
+            if isinstance(exc, OSError):
+                messagebox.showwarning("設定載入失敗", f"無法讀取設定檔：{exc}\n程式將使用目前的預設值繼續。")
             data = None
-        prompt = "偵測到上次的任務快照，是否要恢復來源與轉錄設定？"
-        if not self._last_task_snapshot:
-            prompt = f"偵測到上次的設定檔 ({os.path.basename(CONFIG_FILE)})。\n是否要載入？"
-        if data is not None and messagebox.askyesno("載入設定", prompt):
-            try:
-                snapshot = self._read_task_snapshot()
-                if snapshot:
-                    data.update({key: value for key, value in snapshot["settings"].items()
-                                 if key not in TASK_SNAPSHOT_CONNECTION_FIELDS})
-                self._loading_settings = True
-                self.main_rules_text.unbind("<<Modified>>")
-                self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", "models/gemini-2.5-pro")); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
-                self.use_custom_endpoint_var.set(data.get("use_custom_endpoint", False)); self.custom_base_url_var.set(data.get("custom_base_url", ""))
-                self.output_dir_var.set(data.get("output_dir", ""))
-                batch_settings = batch_settings_from_settings(data)
+        if data is None:
+            self.main_rules_text.edit_modified(False)
+            self._set_ui_state(tk.NORMAL)
+            self._schedule_auto_fetch_models(delay_ms=200)
+            return
+        path = data.get("last_task_snapshot")
+        self._last_task_snapshot = path if isinstance(path, str) else None
+        snapshot = self._read_task_snapshot()
+        try:
+            self._loading_settings = True
+            self.main_rules_text.unbind("<<Modified>>")
+            self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", "models/gemini-2.5-pro")); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
+            self.use_custom_endpoint_var.set(data.get("use_custom_endpoint", False)); self.custom_base_url_var.set(data.get("custom_base_url", ""))
+            self.output_dir_var.set(data.get("output_dir", ""))
+            batch_settings = batch_settings_from_settings(data)
+            if snapshot:
+                self.app_mode_var.set("batch" if snapshot["input_files"] else "single")
+                if snapshot["input_files"]:
+                    # 沿用快照的續傳策略，避免恢復佇列時刪除已完成的暫存。
+                    batch_settings["batch_resume"] = snapshot["settings"].get("batch_resume", batch_settings["batch_resume"])
+            else:
                 self.app_mode_var.set(batch_settings["app_mode"])
-                self.batch_recursive_var.set(batch_settings["batch_recursive"])
-                self.batch_resume_var.set(batch_settings["batch_resume"])
-                self.temp_dir_var.set(data.get("temp_dir", os.path.join(APP_PATH, "temp"))); self.correction_threshold_var.set(data.get("correction_threshold", "5")); self.overlap_tolerance_var.set(data.get("overlap_tolerance", "0.5"))
-                self.truncation_threshold_var.set(data.get("truncation_threshold", "60")); self.workers_var.set(data.get("workers", "1")); self.rpm_var.set(data.get("rpm", "3"))
-                self._set_export_formats(export_formats_from_settings(data))
-                self.empty_abort_threshold_var.set(data.get("empty_abort_threshold", "5")); self.language_var.set(data.get("language", "繁體中文")); self.max_chars_var.set(data.get("max_chars", "15"))
-                self.enable_report_var.set(data.get("enable_report", True)); self.keep_prompt_var.set(data.get("keep_prompt_file", False)); self.keep_partial_audio_var.set(data.get("keep_partial_audio", True))
-                self.main_rules_text.delete("1.0", tk.END); self.main_rules_text.insert(tk.END, data.get("main_rules", DEFAULT_PROMPT_TEMPLATE.strip()))
-                self.terms_tree.delete(*self.terms_tree.get_children())
-                for t in data.get("terms_list", []):
-                    if isinstance(t, list) and len(t) >= 2:
-                        orig, trans = t[0], t[1]; gender = t[2] if len(t) > 2 and t[2] in GENDER_OPTIONS else GENDER_OPTIONS[0]
-                        self.terms_tree.insert("", tk.END, values=(orig, trans, gender))
-                if snapshot:
-                    self._restore_task_sources(snapshot)
-                    self.log(f"已載入任務快照：{self._last_task_snapshot}")
-                self.log(f"成功從 {CONFIG_FILE} 載入設定。")
-            except Exception as e: self.log(f"自動載入設定檔失敗：{e}")
-            finally:
-                self._loading_settings = False
-                self.settings_changed = False
-                self.main_rules_text.edit_modified(False); self.main_rules_text.bind("<<Modified>>", self._on_text_modified); self._set_ui_state(tk.NORMAL)
-                try:
-                    self.lookup_chunk_duration_var.set(self.chunk_duration_var.get())
-                except AttributeError:
-                    pass
-                self._schedule_auto_fetch_models(delay_ms=200)
-        else: 
-            self.main_rules_text.edit_modified(False); self._set_ui_state(tk.NORMAL)
+            self.batch_recursive_var.set(batch_settings["batch_recursive"])
+            self.batch_resume_var.set(batch_settings["batch_resume"])
+            self.temp_dir_var.set(data.get("temp_dir", os.path.join(APP_PATH, "temp"))); self.correction_threshold_var.set(data.get("correction_threshold", "5")); self.overlap_tolerance_var.set(data.get("overlap_tolerance", "0.5"))
+            self.truncation_threshold_var.set(data.get("truncation_threshold", "60")); self.workers_var.set(data.get("workers", "1")); self.rpm_var.set(data.get("rpm", "3"))
+            self._set_export_formats(export_formats_from_settings(data))
+            self.empty_abort_threshold_var.set(data.get("empty_abort_threshold", "5")); self.language_var.set(data.get("language", "繁體中文")); self.max_chars_var.set(data.get("max_chars", "15"))
+            self.enable_report_var.set(data.get("enable_report", True)); self.keep_prompt_var.set(data.get("keep_prompt_file", False)); self.keep_partial_audio_var.set(data.get("keep_partial_audio", True))
+            self.main_rules_text.delete("1.0", tk.END); self.main_rules_text.insert(tk.END, data.get("main_rules", DEFAULT_PROMPT_TEMPLATE.strip()))
+            self.terms_tree.delete(*self.terms_tree.get_children())
+            for t in data.get("terms_list", []):
+                if isinstance(t, list) and len(t) >= 2:
+                    orig, trans = t[0], t[1]; gender = t[2] if len(t) > 2 and t[2] in GENDER_OPTIONS else GENDER_OPTIONS[0]
+                    self.terms_tree.insert("", tk.END, values=(orig, trans, gender))
+            if snapshot:
+                self._restore_task_sources(snapshot)
+                self.log(f"已載入任務快照：{self._last_task_snapshot}")
+            self.log(f"成功從 {CONFIG_FILE} 載入設定。")
+        except Exception as e:
+            self.log(f"自動載入設定檔失敗：{e}")
+        finally:
+            self._loading_settings = False
+            self.settings_changed = False
+            self.main_rules_text.edit_modified(False); self.main_rules_text.bind("<<Modified>>", self._on_text_modified); self._set_ui_state(tk.NORMAL)
+            try:
+                self.lookup_chunk_duration_var.set(self.chunk_duration_var.get())
+            except AttributeError:
+                pass
             self._schedule_auto_fetch_models(delay_ms=200)
 
     def _ensure_parameter_entries_editable(self):

@@ -208,6 +208,8 @@ class PreflightTests(unittest.TestCase):
         app.language_var = _Var("繁體中文")
         app._model_catalogue = (("test-key-123", None), ["models/gemini-2.5-pro"])
         app._model_fetch_seq = 1
+        app._model_source_url = None
+        app._loading_settings = False
         app._model_fetch_after_id = "after#1"
         app._preflight_feedback = None
         app._preflight_anchors = {}
@@ -301,6 +303,40 @@ class PreflightTests(unittest.TestCase):
         self.info.assert_not_called()
         self._assert_no_requests()
 
+    def test_switching_service_sources_clears_selection_until_the_new_catalogue_arrives(self):
+        app = self._app()
+        custom_url = "https://example.invalid"
+        for custom, url, current_model, next_model in (
+            (True, custom_url, "gemini-2.5-pro", "models/custom-transcribe"),
+            (True, custom_url + "/another", "models/custom-transcribe", "models/another-transcribe"),
+            (False, None, "models/another-transcribe", "models/gemini-2.5-pro"),
+        ):
+            with self.subTest(url=url):
+                old_connection = app._connection_settings()
+                self.assertEqual(app.model_name_var.get(), current_model)
+                app.use_custom_endpoint_var.set(custom)
+                if url is not None:
+                    app.custom_base_url_var.set(url)
+                app._schedule_auto_fetch_models()
+                self.assertEqual(app.model_name_var.get(), "")
+                app.model_name_entry.configure.assert_called_with(values=())
+                app._on_models_fetched(1, old_connection, [current_model], None, False)
+                self.assertEqual(app.model_name_var.get(), "")
+                app._on_models_fetched(1, ("test-key-123", url), [next_model], None, False)
+                self.assertEqual(app.model_name_var.get(), next_model)
+        self._assert_no_requests()
+
+    def test_changing_credentials_at_the_same_source_keeps_model_pending_revalidation(self):
+        app = self._app()
+        app.api_key_var.set("another-test-key")
+        app._schedule_auto_fetch_models()
+        self.assertEqual(app.model_name_var.get(), "gemini-2.5-pro")
+        app._start_transcription()
+        widget, label = app._preflight_anchors["model_name"]
+        widget.focus_set.assert_called_once()
+        self.assertIn("尚無可用模型清單", label.configure.call_args.kwargs["text"])
+        self._assert_no_requests()
+
     def test_all_launch_paths_reject_an_active_task_before_route_specific_work(self):
         for launch, kwargs in (
             ("_start_transcription", {}), ("_start_batch_transcription", {}),
@@ -380,6 +416,11 @@ class PromptSettingsTests(unittest.TestCase):
         app.is_closing = False
         app.master = mock.Mock()
         app.log = mock.Mock()
+        app.file_path_var = _Var("")
+        app.segment_tree = mock.Mock()
+        app.segment_tree.get_children.return_value = ()
+        app.batch_model = gui.BatchQueueModel()
+        app.status_var = _Var("")
         app._set_ui_state = mock.Mock()
         app._schedule_auto_fetch_models = mock.Mock()
         return app
@@ -395,7 +436,8 @@ class PromptSettingsTests(unittest.TestCase):
                 app = self._app()
                 with mock.patch.object(gui, "CONFIG_FILE", path), \
                         mock.patch.object(gui.filedialog, "askopenfilename", return_value=path, create=True), \
-                        mock.patch.object(gui.messagebox, "askyesno", return_value=True, create=True) as confirm, \
+                        mock.patch.object(gui.messagebox, "askyesno", create=True,
+                                          side_effect=AssertionError("unexpected settings confirmation")), \
                         mock.patch.object(gui.messagebox, "showerror", create=True,
                                           side_effect=AssertionError("unexpected settings error")):
                     if startup:
@@ -403,7 +445,6 @@ class PromptSettingsTests(unittest.TestCase):
                         self.assertTrue(app._save_config_file(silent=True))
                     else:
                         app._import_settings()
-                self.assertEqual([call.args[0] for call in confirm.call_args_list], ["載入設定"] if startup else [])
                 with open(path, encoding="utf-8") as handle:
                     saved = json.load(handle)
                 self.assertNotIn("scene_preset", saved)
@@ -429,9 +470,118 @@ class PromptSettingsTests(unittest.TestCase):
         self.assertEqual((app.language_var.get(), app.max_chars_var.get()), ("日本語", "23"))
         self.assertTrue(app.settings_changed)
 
+    def test_first_startup_silently_creates_default_settings_and_keeps_ui_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            app = self._app()
+            app.language_var.set("繁體中文")
+            app.main_rules_text.insert(gui.tk.END, gui.DEFAULT_PROMPT_TEMPLATE.strip())
+            with mock.patch.object(gui, "CONFIG_FILE", path), \
+                    mock.patch.object(gui.messagebox, "askyesno", create=True) as confirm, \
+                    mock.patch.object(gui.messagebox, "showerror", create=True) as error, \
+                    mock.patch.object(gui.messagebox, "showwarning", create=True) as warning:
+                app._load_settings_on_startup()
+            with open(path, encoding="utf-8") as handle:
+                saved = json.load(handle)
+            self.assertEqual(saved["main_rules"], gui.DEFAULT_PROMPT_TEMPLATE.strip())
+            self.assertEqual(saved["language"], "繁體中文")
+            self.assertEqual(saved["api_key"], "")
+            app._set_ui_state.assert_called_once_with(gui.tk.NORMAL)
+            confirm.assert_not_called()
+            error.assert_not_called()
+            warning.assert_not_called()
+
+    def test_startup_reports_disk_failures_without_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            for exists, message in ((False, "無法寫入設定檔"), (True, "自動載入設定檔失敗")):
+                with self.subTest(existing=exists):
+                    if exists:
+                        os.mkdir(path)
+                    app = self._app()
+                    app.main_rules_text.insert(gui.tk.END, "內置提示語")
+                    with mock.patch.object(gui, "CONFIG_FILE", path), \
+                            mock.patch.object(gui.os, "replace", side_effect=PermissionError("寫入遭拒")), \
+                            mock.patch.object(gui.messagebox, "askyesno", create=True) as confirm, \
+                            mock.patch.object(gui.messagebox, "showwarning", create=True) as warning:
+                        app._load_settings_on_startup()
+                    self.assertIn(message, app.log.call_args.args[0])
+                    self.assertEqual(app.main_rules_text.get(), "內置提示語")
+                    app._set_ui_state.assert_called_once_with(gui.tk.NORMAL)
+                    confirm.assert_not_called()
+                    warning.assert_called_once()
+                    warning.reset_mock()
+
+    def test_startup_restores_global_preferences_and_snapshot_sources_separately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            media = os.path.join(tmp, "來源.wav")
+            app = self._app()
+            app.api_key_var.set("previous-test-key")
+            app.model_name_var.set("models/old-provider-model")
+            app.language_var.set("日本語")
+            app.custom_base_url_var.set("https://old.example.invalid")
+            app.main_rules_text.insert(gui.tk.END, "舊任務提示語")
+            segments = [{"start_time": "00:00:00,000", "end_time": "00:00:01,000", "label": "選段"}]
+            config = types.SimpleNamespace(temp_dir=tmp, input_file=media, multi_segments=segments)
+            app._save_task_snapshot(config, is_partial_task=False)
+            with open(app._last_task_snapshot, encoding="utf-8") as handle:
+                snapshot = json.load(handle)
+            self.assertFalse(set(gui.TASK_SNAPSHOT_CONNECTION_FIELDS) & snapshot["settings"].keys())
+            # 舊快照即使殘留連線欄位，也一律以本機設定檔為準。
+            snapshot["settings"].update(api_key="old-test-key", use_custom_endpoint=False,
+                                        custom_base_url="https://old.example.invalid")
+            with open(app._last_task_snapshot, "w", encoding="utf-8") as handle:
+                json.dump(snapshot, handle)
+            app.api_key_var.set("current-test-key")
+            app.model_name_var.set("models/current-provider-model")
+            app.use_custom_endpoint_var.set(True)
+            app.custom_base_url_var.set("https://current.example.invalid")
+            app.language_var.set("繁體中文")
+            app.output_dir_var.set(tmp)
+            app.main_rules_text.insert(gui.tk.END, "本機自訂提示語")
+            with mock.patch.object(gui, "CONFIG_FILE", path), \
+                    mock.patch.object(gui.messagebox, "askyesno", create=True) as confirm, \
+                    mock.patch.object(gui.multiprocessing, "Process") as process:
+                self.assertTrue(app._save_config_file(silent=True))
+                restored = self._app()
+                restored._load_settings_on_startup()
+            self.assertEqual(restored._connection_settings(), ("current-test-key", "https://current.example.invalid"))
+            self.assertEqual(restored.model_name_var.get(), "models/current-provider-model")
+            self.assertEqual(restored.language_var.get(), "繁體中文")
+            self.assertEqual(restored.output_dir_var.get(), tmp)
+            self.assertEqual(restored.main_rules_text.get(), "本機自訂提示語")
+            self.assertEqual(restored.full_file_path, media)
+            restored.segment_tree.insert.assert_called_once_with("", gui.tk.END, values=(
+                "00:00:00,000", "00:00:01,000", "選段",
+            ))
+            confirm.assert_not_called()
+            process.assert_not_called()
+
+    def test_restoring_batch_sources_keeps_the_snapshot_resume_strategy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            media = os.path.join(tmp, "來源.wav")
+            with open(media, "wb"):
+                pass
+            app = self._app()
+            app.batch_resume_var.set("重新開始")
+            app.main_rules_text.insert(gui.tk.END, "本機自訂提示語")
+            config = types.SimpleNamespace(temp_dir=tmp, input_file=None, input_files=[media], recreate=True)
+            app._save_task_snapshot(config, is_partial_task=False)
+            with mock.patch.object(gui, "CONFIG_FILE", path), \
+                    mock.patch.object(gui.messagebox, "askyesno", create=True) as confirm:
+                self.assertTrue(app._save_config_file(silent=True))
+                restored = self._app()
+                restored._load_settings_on_startup()
+            self.assertEqual(restored.batch_model.paths(), [media])
+            self.assertEqual(restored.app_mode_var.get(), "batch")
+            self.assertEqual(restored.batch_resume_var.get(), "恢復任務")
+            confirm.assert_not_called()
+
 
 class TaskSnapshotTests(unittest.TestCase):
-    def test_confirming_startup_restores_last_task_instead_of_later_preferences(self):
+    def test_startup_restores_snapshot_sources_and_latest_preferences_in_tk(self):
         try:
             root = gui.tk.Tk()
         except (AttributeError, getattr(gui.tk, "TclError", RuntimeError)):
@@ -450,7 +600,7 @@ class TaskSnapshotTests(unittest.TestCase):
                     mock.patch.object(gui.threading, "Thread"), \
                     mock.patch.object(gui.messagebox, "showinfo", side_effect=AssertionError("unexpected info dialog")), \
                     mock.patch.object(gui.messagebox, "showerror", side_effect=AssertionError("unexpected error dialog")), \
-                    mock.patch.object(gui.messagebox, "askyesno", return_value=True):
+                    mock.patch.object(gui.messagebox, "askyesno", side_effect=AssertionError("unexpected confirmation")):
                 app = gui.TranscriptionApp(root)
                 app.ffmpeg_path = "ffmpeg"
                 app.full_file_path = media
@@ -470,10 +620,10 @@ class TaskSnapshotTests(unittest.TestCase):
                 second_root = gui.tk.Toplevel(root)
                 second_root.withdraw()
                 restored = gui.TranscriptionApp(second_root)
-                self.assertEqual(restored.language_var.get(), "日本語")
+                self.assertEqual(restored.language_var.get(), "English")
                 self.assertEqual(restored.chunk_duration_var.get(), "120")
                 self.assertEqual(restored.full_file_path, media)
-                self.assertEqual(restored.temp_dir_var.get(), os.path.join(tmp, "舊暫存"))
+                self.assertEqual(restored.temp_dir_var.get(), os.path.join(tmp, "新暫存"))
                 self.assertEqual(restored._get_multi_segments(), [
                     {"start_time": "00:00:04,000", "end_time": "00:00:06,000", "label": "選段"}
                 ])
