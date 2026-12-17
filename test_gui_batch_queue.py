@@ -275,10 +275,12 @@ class PreflightTests(unittest.TestCase):
                      available_models=["models/gemini-2.5-pro"], language="繁體中文")
         check = object.__new__(gui.TranscriptionApp)._validate_preflight
         self.assertIsNone(check(**valid))
+        self.assertIsNone(check(**(valid | {"api_key": " AQ.fake-Google_key123 "})))
         for overrides, field, reason, action in (
             ({"api_key": " \t"}, "api_key", "缺少 API Key", "請輸入 API Key。"),
             ({"api_key": "abc"}, "api_key", "API Key 格式錯誤", "請確認金鑰完整且沒有空白。"),
             ({"api_key": "abc def ghi"}, "api_key", "API Key 格式錯誤", "請確認金鑰完整且沒有空白。"),
+            ({"api_key": "AQ.fake Google_key123"}, "api_key", "API Key 格式錯誤", "請確認金鑰完整且沒有空白。"),
             ({"base_url": " "}, "base_url", "缺少 Base URL", "請填寫自訂端點的 Base URL。"),
             ({"model_name": "gemini-2.5-por"}, "model_name", "模型不在清單內", "請從下拉清單選擇模型。"),
             ({"available_models": None}, "model_name", "尚無可用模型清單", "請按「刷新」取得清單。"),

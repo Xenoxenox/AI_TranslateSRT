@@ -1855,7 +1855,7 @@ class TranscriptionApp:
         api_key = api_key.strip()
         if not api_key:
             return _PreflightIssue("api_key", "缺少 API Key", "請輸入 API Key。")
-        key_pattern = r"[A-Za-z0-9_-]{8,}" if base_url is None else r"[!-~]{8,}"
+        key_pattern = r"[A-Za-z0-9._-]{8,}" if base_url is None else r"[!-~]{8,}"
         if not re.fullmatch(key_pattern, api_key):
             return _PreflightIssue("api_key", "API Key 格式錯誤", "請確認金鑰完整且沒有空白。")
         if base_url is not None and not base_url.strip():
