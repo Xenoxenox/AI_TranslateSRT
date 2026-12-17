@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '發行版本號（例如 v3.1.0；標籤觸發時自動取 tag 名稱）'
+        description: '發行版本號（例如 v3.3.0；標籤觸發時自動取 tag 名稱）'
         required: false
-        default: 'v3.1.0'
+        default: 'v3.3.0'
       publish_release:
         description: '手動觸發時是否同步建立/更新 GitHub Release'
         type: boolean
@@ -86,6 +86,13 @@ jobs:
           pip install -r requirements.txt pyinstaller
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Run headless regression tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m unittest discover -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Pre-build syntax, CLI, prompt, and security checks
         shell: python
         run: |
@@ -113,18 +120,18 @@ jobs:
               assert flag in help_res.stdout, f"Missing CLI flag: {flag}"
 
           import transcribe_pro_gui_v2_93 as g
-          assert "ASMR日译中" in g.SCENE_PRESETS and "ASMR日文转写" in g.SCENE_PRESETS
-          for name, cfg in g.SCENE_PRESETS.items():
-              sub = cfg.get("sub_templates", {})
-              txt = cfg["template"].strip().format(
-                  language=cfg["language"],
-                  max_chars=cfg["max_chars"],
-                  fifth_priority=sub.get("fifth", g.FIFTH_PRIORITY_TEMPLATE),
-                  sixth_priority=g.SIXTH_PRIORITY_TEMPLATE.format(terms_list=" * Test = 測試"),
-                  seventh_priority=sub.get("seventh", g.SEVENTH_PRIORITY_TEMPLATE),
-                  final_instruction=sub.get("final_instruction", g.FINAL_INSTRUCTION_TEMPLATE).format(language=cfg["language"]),
-              )
-              assert "測試" in txt
+          assert g.DEFAULT_MODEL_NAME == "models/gemini-4-hydrogen"
+          assert callable(g.normalize_sources)
+          assert not hasattr(g, "SCENE_PRESETS"), "Retired scene presets must not return."
+          assert g.TASK_SNAPSHOT_CONNECTION_FIELDS == ("api_key", "custom_base_url", "use_custom_endpoint")
+          assert g.TranscriptionApp._validate_connection("AQ.Ab8RN6Jes0fake-Google_Key", None) is None
+          prompt = g.DEFAULT_PROMPT_TEMPLATE.format(
+              language="繁體中文", max_chars="16", fifth_priority=g.FIFTH_PRIORITY_TEMPLATE,
+              sixth_priority=g.SIXTH_PRIORITY_TEMPLATE.format(terms_list=""),
+              seventh_priority=g.SEVENTH_PRIORITY_TEMPLATE,
+              final_instruction=g.FINAL_INSTRUCTION_TEMPLATE.format(language="繁體中文"),
+          )
+          assert "繁體中文" in prompt
 
           with open("AI_TranslateSRT.spec", encoding="utf-8") as sf:
               spec_src = sf.read()
@@ -235,26 +242,25 @@ jobs:
 
           notes = f"""## AI_TranslateSRT {version}（Windows 發行版）
 
-          基於 [suyanali/AI_TranslateSRT](https://github.com/suyanali/AI_TranslateSRT) `v3.0` 升級並保留本分支全部增強特性：
+          ### 主要更新
 
-          - **上游模型自動獲取（v3.1.0）**：填入 API Key（或切換自訂端點）後自動防抖拉取上游可用模型清單供下拉選用，支援手動刷新與手填。
-          - **強制中止任務與設定即時保存（v3.1.0）**：新增「中止任務」按鈕立即終止後端程序樹（無需等待重試倒數或網路超時，保留已完成分段供恢復）；修改輸出目錄等設定即時原子寫入 `config.json` 防強退遺失。
-          - **多區段轉錄與時間範圍 Resume（v3.0）**：支援自由挑選多個時段轉錄合併（`_selected.srt`）與小段中斷恢復。
-          - **安全短檔名上傳（v3.0）**：官方 API 上傳自動建立 `up-000001.mp3` 短英文副本並於完成後清除。
-          - **自訂 Vertex AI 相容端點**：支援 `--custom_base_url` 與內聯音訊發送。
-          - **輸出與日誌分離**：支援自訂 `--output_dir`，執行日誌統一歸檔至 `logs/`。
-          - **ASMR 場景預設與日譯中假名守衛**：內建場景預設與語言下拉框，輸出殘留假名自動重試。
-          - **GUI 滾動與子程序退出優化**：外層 Canvas 滾動、內層文字框滾輪放行、`os._exit` 安全退出防卡死。
+          - **單頁轉錄主流程**：固定上下分欄，來源、API Key、模型、目標語言及開始／中止任務集中於首屏；狀態與日誌留在下方輸出區。
+          - **來源自動判斷**：選單可加入單檔、多個檔案或資料夾；程式依來源清單選擇轉錄或佇列執行，支援遞迴掃描。
+          - **分層設定**：提示語、區段、術語、輸出格式和請求參數收在可折疊進階設定；端點、目錄及閾值移至獨立設定視窗。
+          - **獨立工具箱**：反查工具和離線 SRT→LRC/VTT 轉換由主選單開啟。離線轉換不需要 API Key 或 FFmpeg。
+          - **啟動與轉錄前檢查**：自動載入本機設定，轉錄前檢查 API Key、可用模型及自訂端點設定。
+          - **預設模型**：`models/gemini-4-hydrogen`。已儲存的模型選擇予以保留。
+          - **Google API Key 格式**：接受包含點號的 `AQ.…` 格式。API Key 仍明文保存在本機 `config.json`。
+          - **場景預設退役**：ASMR 翻譯子模板不再自動套用；需要舊行為時，可將對應提示語貼回自訂系統提示語並保留 `Unicode U+3040-U+30FF`。
 
-          ### 使用方式
+          ### 安裝
 
           1. 下載 `{zip_name}` 並解壓。
-          2. 確認 `{exe_name}` 與 `ffmpeg.exe` **位於同一資料夾**（缺一不可）。
-          3. 雙擊 `{exe_name}` 啟動。
-          4. 首次啟動時在介面填入你自己的 Gemini API Key；程式會自動保存設定於同目錄 `config.json`。
+          2. 確認 `{exe_name}` 與 `ffmpeg.exe` **位於同一資料夾**。
+          3. 雙擊 `{exe_name}` 啟動，首次使用時輸入自己的 Gemini API Key。
+          4. 設定和 API Key 會明文保存在同目錄 `config.json`，請勿分享此檔案。
 
-          > 發行包**不含** `config.json`，請使用你自己的 API Key。
-          > SHA256 (`{zip_name}`): `{digest}`
+          SHA256 (`{zip_name}`): `{digest}`
           """
           with open("release_notes.md", "w", encoding="utf-8", newline="\n") as nf:
               nf.write(textwrap.dedent(notes).strip() + "\n")
