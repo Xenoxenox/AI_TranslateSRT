@@ -102,9 +102,13 @@ class CollapsibleFrame(ttk.Frame):
             self.toggle_button.config(text="▶")
             self._is_expanded.set(False)
         else:
-            self.content_frame.grid(row=1, column=0, columnspan=2, sticky='nsew', padx=5, pady=5)
-            self.toggle_button.config(text="▼")
-            self._is_expanded.set(True)
+            self.expand()
+
+    def expand(self):
+        """顯示同屏內容並更新摺疊按鈕。可重複呼叫。"""
+        self.content_frame.grid(row=1, column=0, columnspan=2, sticky='nsew', padx=5, pady=5)
+        self.toggle_button.config(text="▼")
+        self._is_expanded.set(True)
 
 # ==============================================================================
 #  Tooltip 輔助類別 
@@ -760,6 +764,7 @@ class TranscriptionApp:
         style.configure("TCheckbutton", font=(self.preferred_font, 10))
         style.configure("Toggle.TButton", padding=2, relief="flat", font=(self.preferred_font, 8))
         style.configure("Stop.TButton", padding=6, relief="flat", foreground="#b00020", font=(self.preferred_font, 10, "bold"))
+        style.configure("Link.TButton", foreground="#145ca3", padding=2, font=(self.preferred_font, 10, "underline"))
 
     def _check_dependencies(self):
         self.ffmpeg_path = get_ffmpeg_path()
@@ -827,65 +832,112 @@ class TranscriptionApp:
             self.lookup_result_var.set("結果: 計算失敗")
     # --- END NEW ---
     
+    # ADR: docs/adr/0003-fixed-split-layout.md
     def _create_widgets(self):
-        # --- 滾動容器外殼：避免內容超出窗口高度時底部控件被裁切 ---
-        outer = ttk.Frame(self.master)
-        outer.pack(fill=tk.BOTH, expand=True)
+        self._task_inputs = []
+        self._preflight_anchors = {}
+        self._create_parameter_vars()
 
-        self._main_canvas = tk.Canvas(outer, highlightthickness=0)
-        vscroll = ttk.Scrollbar(outer, orient="vertical", command=self._main_canvas.yview)
-        self._main_canvas.configure(yscrollcommand=vscroll.set)
+        panes = ttk.Frame(self.master, padding=10)
+        panes.pack(fill=tk.BOTH, expand=True)
+        panes.columnconfigure(0, weight=1)
+        panes.rowconfigure(1, weight=1)
+        operation = ttk.Frame(panes)
+        operation.grid(row=0, column=0, sticky="ew")
+        output = ttk.Frame(panes)
+        output.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
 
-        vscroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self._main_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._create_primary_controls(operation)
+        self._create_advanced_controls(operation)
+        self._create_settings_page()
+        self._create_toolbox()
+        self._create_output_controls(output)
+        self._process_log_queue()
 
-        main_frame = ttk.Frame(self._main_canvas, padding="10")
-        self._main_canvas_window = self._main_canvas.create_window((0, 0), window=main_frame, anchor="nw")
+    def _create_primary_controls(self, parent):
+        fields = ttk.Frame(parent)
+        fields.pack(fill=tk.X)
+        fields.columnconfigure(1, weight=1)
+        fields.columnconfigure(3, weight=1)
 
-        # 內容尺寸變化時更新滾動區域
-        def _on_content_configure(event):
-            self._main_canvas.configure(scrollregion=self._main_canvas.bbox("all"))
-        main_frame.bind("<Configure>", _on_content_configure)
-
-        # 畫布寬度變化時，讓內容幀寬度跟隨畫布，避免橫向留白
-        def _on_canvas_configure(event):
-            self._main_canvas.itemconfigure(self._main_canvas_window, width=event.width)
-        self._main_canvas.bind("<Configure>", _on_canvas_configure)
-
-        # 鼠標滾輪（Windows / macOS：<MouseWheel>；Linux：Button-4/5）
-        def _on_mousewheel(event):
-            # 鼠標懸停在內層可滾動文字框或 Combobox 下拉清單時，放行給組件自身處理
-            if isinstance(event.widget, (tk.Text, tk.Listbox)) or (
-                isinstance(event.widget, str) and ".popdown." in event.widget
-            ):
-                return
-            if event.num == 4:
-                self._main_canvas.yview_scroll(-1, "units")
-            elif event.num == 5:
-                self._main_canvas.yview_scroll(1, "units")
-            else:
-                self._main_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-        self._main_canvas.bind_all("<MouseWheel>", _on_mousewheel)
-        self._main_canvas.bind_all("<Button-4>", _on_mousewheel)
-        self._main_canvas.bind_all("<Button-5>", _on_mousewheel)
-
-        # --- 1. 來源 ---
-        file_frame = ttk.LabelFrame(main_frame, text=" 1. 來源 ", padding="10")
-        file_frame.pack(fill=tk.X, padx=5, pady=5)
-
-        source_row = ttk.Frame(file_frame)
-        source_row.pack(side=tk.TOP, fill=tk.X, pady=(6, 0))
-        self.browse_button = ttk.Button(source_row, text="加入檔案...", command=self._select_source_files)
-        self.browse_button.pack(side=tk.RIGHT)
-        self.batch_add_folder_button = ttk.Button(source_row, text="加入資料夾...", command=self._select_source_folder)
-        self.batch_add_folder_button.pack(side=tk.RIGHT, padx=4)
-        self.batch_recursive_check = ttk.Checkbutton(source_row, text="資料夾遞迴掃描", variable=self.batch_recursive_var)
-        self.batch_recursive_check.pack(side=tk.RIGHT, padx=(0, 4))
         self.file_path_var = tk.StringVar(value="尚未選擇來源")
-        self.file_path_label = ttk.Label(source_row, textvariable=self.file_path_var, anchor="w", relief="sunken", padding=(5, 2))
-        self.file_path_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+        ttk.Label(fields, text="來源").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        source = ttk.Frame(fields)
+        source.grid(row=0, column=1, columnspan=3, sticky="ew", pady=3)
+        self.browse_button = ttk.Menubutton(source, text="選擇來源")
+        self.browse_button.pack(side=tk.RIGHT)
+        source_menu = tk.Menu(self.browse_button, tearoff=False)
+        source_menu.add_command(label="加入檔案…", command=self._select_source_files)
+        source_menu.add_command(label="加入資料夾…", command=self._select_source_folder)
+        source_menu.add_command(label="管理來源清單…", command=self._show_source_queue)
+        self.browse_button.configure(menu=source_menu)
+        ttk.Label(source, textvariable=self.file_path_var, width=1).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
 
-        self.batch_frame = ttk.Frame(file_frame)
+        self.api_key_entry = self._labeled_entry(fields, "API Key", self.api_key_var, 1)
+        self._anchor_preflight("api_key", self.api_key_entry, fields, row=2, column=1)
+        self.language_var = tk.StringVar(value="繁體中文")
+        ttk.Label(fields, text="目標語言").grid(row=1, column=2, sticky="w", padx=(12, 8))
+        self.language_entry = ttk.Combobox(fields, textvariable=self.language_var, values=LANGUAGE_PRESETS, width=12)
+        self.language_entry.grid(row=1, column=3, sticky="ew", pady=3)
+        self._anchor_preflight("language", self.language_entry, fields, row=2, column=3)
+
+        ttk.Label(fields, text="模型").grid(row=3, column=0, sticky="w", padx=(0, 8))
+        model_frame = ttk.Frame(fields)
+        model_frame.grid(row=3, column=1, sticky="ew", pady=3)
+        self.model_name_entry = ttk.Combobox(model_frame, textvariable=self.model_name_var, state="readonly", width=15)
+        self.model_name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 4), pady=2)
+        self.refresh_models_button = ttk.Button(model_frame, text="刷新", command=lambda: self._trigger_fetch_models(manual=True))
+        self.refresh_models_button.pack(side=tk.RIGHT)
+        self._anchor_preflight("model_name", self.model_name_entry, fields, row=4, column=1, columnspan=3)
+
+        connection = ttk.Frame(fields)
+        connection.grid(row=3, column=2, columnspan=2, sticky="w", padx=(12, 0))
+        self.service_source_var = tk.StringVar()
+        ttk.Label(connection, textvariable=self.service_source_var).pack(side=tk.LEFT)
+        self.settings_link = ttk.Button(connection, text="更改", style="Link.TButton", command=self._open_settings)
+        self.settings_link.pack(side=tk.LEFT, padx=(6, 0))
+
+        action = ttk.Frame(parent)
+        action.pack(fill=tk.X, pady=(5, 4))
+        self.start_button = ttk.Button(action, text="開始轉錄", command=self._start_transcription, width=14)
+        self.start_button.grid(row=0, column=0, sticky="w")
+        self.stop_button = ttk.Button(action, text="中止任務", command=self._stop_transcription, style="Stop.TButton", width=14)
+        self.stop_button.grid(row=0, column=0, sticky="w")
+        self.stop_button.grid_remove()
+        self._task_inputs.extend((self.browse_button, self.api_key_entry, self.language_entry,
+                                  self.model_name_entry, self.refresh_models_button))
+
+    def _create_advanced_controls(self, parent):
+        self.advanced_section = CollapsibleFrame(parent, text="進階設定")
+        self.advanced_section.pack(fill=tk.X)
+        viewport = self.advanced_section.content_frame
+        canvas = tk.Canvas(viewport, height=265, highlightthickness=0)
+        self._advanced_canvas = canvas
+        scroll = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        canvas.configure(yscrollcommand=scroll.set)
+        content = ttk.Frame(canvas, padding=(4, 0, 8, 4))
+        window = canvas.create_window(0, 0, window=content, anchor="nw")
+        content.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox(window)))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        self._create_source_queue(content)
+        self._create_advanced_parameters(content)
+        self._create_prompt_controls(content)
+        self._create_segment_controls(content)
+
+    def _show_source_queue(self):
+        self.advanced_section.expand()
+        self._advanced_canvas.update_idletasks()
+        self._advanced_canvas.yview_moveto(0)
+        self.batch_recursive_check.focus_set()
+
+    def _create_source_queue(self, parent):
+        source_group = ttk.LabelFrame(parent, text="來源清單", padding=6)
+        source_group.pack(fill=tk.X, pady=(0, 6))
+        self.batch_recursive_check = ttk.Checkbutton(source_group, text="資料夾遞迴掃描", variable=self.batch_recursive_var)
+        self.batch_recursive_check.pack(anchor="w")
+        self.batch_frame = ttk.Frame(source_group)
         batch_tree_frame = ttk.Frame(self.batch_frame)
         batch_tree_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(6, 4))
         batch_tree_frame.columnconfigure(0, weight=1)
@@ -912,24 +964,12 @@ class TranscriptionApp:
         self.batch_clear_button = ttk.Button(batch_button_frame, text="清空", command=self._batch_clear)
         self.batch_clear_button.pack(side=tk.LEFT, padx=4)
 
-        batch_action_frame = ttk.Frame(self.batch_frame)
-        batch_action_frame.pack(side=tk.TOP, fill=tk.X, pady=(4, 0))
-        ttk.Label(batch_action_frame, text="續傳策略:").pack(side=tk.LEFT, padx=(0, 4))
-        self.batch_resume_combo = ttk.Combobox(batch_action_frame, textvariable=self.batch_resume_var, state="readonly", width=10, values=["自動偵測", "恢復任務", "重新開始"])
-        self.batch_resume_combo.pack(side=tk.LEFT, padx=(0, 10))
-        self.batch_status_label = ttk.Label(batch_action_frame, textvariable=self.batch_status_var)
-        self.batch_status_label.pack(side=tk.LEFT, padx=10, fill=tk.X, expand=True)
-        CreateToolTip(self.batch_resume_combo, "自動偵測：沿用後端判斷；恢復任務：跳過已有暫存分段；重新開始：清除該檔暫存後重跑。")
+        self.batch_status_label = ttk.Label(self.batch_frame, textvariable=self.batch_status_var)
+        self.batch_status_label.pack(anchor="w", pady=(4, 0))
+        self._task_inputs.extend((self.batch_recursive_check, self.batch_move_up_button, self.batch_move_down_button,
+                                  self.batch_remove_button, self.batch_clear_button))
 
-        # --- 2. 執行參數設定：放在上方，方便先設定後看區段 ---
-        params_frame = ttk.LabelFrame(main_frame, text=" 2. 執行參數設定 ", padding="10")
-        params_frame.pack(fill=tk.X, padx=5, pady=5)
-        # 標籤列固定不擠壓，輸入框列吸收彈性寬度
-        for col in (0, 2, 4):
-            params_frame.columnconfigure(col, weight=0, minsize=140)
-        for col in (1, 3, 5):
-            params_frame.columnconfigure(col, weight=1, minsize=80)
-
+    def _create_parameter_vars(self):
         self.api_key_var = tk.StringVar()
         self.model_name_var = tk.StringVar(value="models/gemini-2.5-pro")
         self.temp_dir_var = tk.StringVar(value=os.path.join(APP_PATH, "temp"))
@@ -946,139 +986,61 @@ class TranscriptionApp:
         self.use_custom_endpoint_var = tk.BooleanVar(value=False)
         self.custom_base_url_var = tk.StringVar()
 
-        ttk.Label(params_frame, text="API Key:").grid(row=0, column=0, sticky="w", padx=5, pady=2)
-        self.api_key_entry = ttk.Entry(params_frame, textvariable=self.api_key_var)
-        self.api_key_entry.grid(row=0, column=1, columnspan=2, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.api_key_entry, "請輸入目前服務來源的 API Key。輸入後會自動取得可用模型清單。")
-        ttk.Label(params_frame, text="模型名稱:").grid(row=0, column=3, sticky="w", padx=5, pady=2)
-        model_frame = ttk.Frame(params_frame)
-        model_frame.grid(row=0, column=4, columnspan=2, sticky="ew", padx=5, pady=2)
-        self.model_name_entry = ttk.Combobox(model_frame, textvariable=self.model_name_var)
-        self.model_name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2, pady=2)
-        self.refresh_models_button = ttk.Button(model_frame, text="刷新", width=5, command=lambda: self._trigger_fetch_models(manual=True))
-        self.refresh_models_button.pack(side=tk.RIGHT, padx=(4, 0))
-        CreateToolTip(self.model_name_entry, "輸入 API Key 後會自動從上游拉取可用模型供選用，也可手動輸入模型名稱。")
-        CreateToolTip(self.refresh_models_button, "立即從上游重新獲取可用模型列表")
+    @staticmethod
+    def _labeled_entry(parent, text, variable, row, column=0, **options):
+        ttk.Label(parent, text=text).grid(row=row, column=column, sticky="w", padx=(0, 8), pady=3)
+        entry = ttk.Entry(parent, textvariable=variable, **options)
+        entry.grid(row=row, column=column + 1, sticky="ew", pady=3)
+        return entry
 
-        self.custom_endpoint_check = ttk.Checkbutton(params_frame, text="使用自訂端點", variable=self.use_custom_endpoint_var, command=self._on_custom_endpoint_toggle)
-        self.custom_endpoint_check.grid(row=2, column=0, sticky="w", padx=5, pady=2)
-        self.base_url_entry = ttk.Entry(params_frame, textvariable=self.custom_base_url_var, state="disabled", width=40)
-        self.base_url_entry.grid(row=2, column=1, columnspan=5, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.base_url_entry, "中轉節點 Vertex AI 端點，例如：https://zenmux.ai/api/vertex-ai\n勾選後生效，留空則報錯。")
+    def _anchor_preflight(self, field, widget, parent, **placement):
+        label = ttk.Label(parent, foreground="#b00020")
+        label.grid(sticky="w", **placement)
+        label.grid_remove()
+        self._preflight_anchors[field] = (widget, label)
 
-        self._preflight_anchors = {}
-        for field, widget, row, col, span in (
-            ("api_key", self.api_key_entry, 1, 1, 2),
-            ("model_name", self.model_name_entry, 1, 4, 2),
-            ("base_url", self.base_url_entry, 3, 1, 5),
-        ):
-            label = ttk.Label(params_frame, foreground="#b00020")
-            label.grid(row=row, column=col, columnspan=span, sticky="w", padx=5)
-            label.grid_remove()
-            self._preflight_anchors[field] = (widget, label)
-
-        ttk.Label(params_frame, text="分段時長 (秒):").grid(row=4, column=0, sticky="w", padx=5, pady=2)
-        self.chunk_duration_entry = ttk.Entry(params_frame, textvariable=self.chunk_duration_var)
-        self.chunk_duration_entry.grid(row=4, column=1, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.chunk_duration_entry, "區段清單流程也會使用：每個區段超過此秒數時，會再切成小段送 API。")
-        ttk.Label(params_frame, text="暫存資料夾:").grid(row=4, column=2, sticky="w", padx=5, pady=2)
-        self.temp_dir_entry = ttk.Entry(params_frame, textvariable=self.temp_dir_var)
-        self.temp_dir_entry.grid(row=4, column=3, columnspan=3, sticky="ew", padx=5, pady=2)
-
-        ttk.Label(params_frame, text="輸出目錄:").grid(row=5, column=0, sticky="w", padx=5, pady=2)
-        self.output_dir_entry = ttk.Entry(params_frame, textvariable=self.output_dir_var)
-        self.output_dir_entry.grid(row=5, column=1, columnspan=4, sticky="ew", padx=5, pady=2)
-        self.output_dir_button = ttk.Button(params_frame, text="瀏覽...", command=self._select_output_dir)
-        self.output_dir_button.grid(row=5, column=5, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.output_dir_entry, "SRT 與 SRT轉錄情況報告的輸出目錄。\n留空 = 與輸入影音檔同目錄。")
-
-        ttk.Label(params_frame, text="修正閾值:").grid(row=6, column=0, sticky="w", padx=5, pady=2)
-        self.correction_threshold_entry = ttk.Entry(params_frame, textvariable=self.correction_threshold_var)
-        self.correction_threshold_entry.grid(row=6, column=1, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.correction_threshold_entry, "觸發自動重跑的嚴重修正次數閾值。")
-        ttk.Label(params_frame, text="重疊容忍 (秒):").grid(row=6, column=2, sticky="w", padx=5, pady=2)
-        self.overlap_tolerance_entry = ttk.Entry(params_frame, textvariable=self.overlap_tolerance_var)
-        self.overlap_tolerance_entry.grid(row=6, column=3, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.overlap_tolerance_entry, "允許的字幕時間軸重疊容忍秒數。設為負數可關閉重疊偵測。")
-        ttk.Label(params_frame, text="結尾空白閾值 (秒):").grid(row=6, column=4, sticky="w", padx=5, pady=2)
-        self.truncation_threshold_entry = ttk.Entry(params_frame, textvariable=self.truncation_threshold_var)
-        self.truncation_threshold_entry.grid(row=6, column=5, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.truncation_threshold_entry, "區段清單流程也會套用。超過此秒數會在日誌提示可疑截斷；設為 0 可停用。")
-
-        ttk.Label(params_frame, text="連續空值中止閾值:").grid(row=7, column=0, sticky="w", padx=5, pady=2)
-        self.empty_abort_threshold_entry = ttk.Entry(params_frame, textvariable=self.empty_abort_threshold_var)
-        self.empty_abort_threshold_entry.grid(row=7, column=1, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.empty_abort_threshold_entry, "連續收到 API 空白回應達到此次數就中止；設為 0 可關閉。")
-        ttk.Label(params_frame, text="併發數 (workers):").grid(row=7, column=2, sticky="w", padx=5, pady=2)
-        self.workers_entry = ttk.Entry(params_frame, textvariable=self.workers_var)
-        self.workers_entry.grid(row=7, column=3, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.workers_entry, "目前區段清單流程會依序處理小段；此欄保留給完整/後續併發流程。")
-        ttk.Label(params_frame, text="每分鐘請求數 (rpm):").grid(row=7, column=4, sticky="w", padx=5, pady=2)
-        self.rpm_entry = ttk.Entry(params_frame, textvariable=self.rpm_var)
-        self.rpm_entry.grid(row=7, column=5, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.rpm_entry, "限制每分鐘 API 請求次數，區段清單流程也會使用。")
-
-        check_frame = ttk.Frame(params_frame)
-        check_frame.grid(row=8, column=0, columnspan=6, sticky="w", padx=5, pady=2)
-        self.report_check = ttk.Checkbutton(check_frame, text="啟用 SRT轉錄情況報告", variable=self.enable_report_var)
-        self.report_check.pack(side=tk.LEFT, padx=(0, 10))
-        self.keep_prompt_check = ttk.Checkbutton(check_frame, text="保留本次執行的 Prompt 檔案 (供偵錯用)", variable=self.keep_prompt_var)
-        self.keep_prompt_check.pack(side=tk.LEFT, padx=(0, 10))
-        self.keep_partial_audio_check = ttk.Checkbutton(check_frame, text="保留切出的區段音訊檔", variable=self.keep_partial_audio_var)
-        self.keep_partial_audio_check.pack(side=tk.LEFT)
-
-        format_frame = ttk.Frame(params_frame)
-        format_frame.grid(row=9, column=0, columnspan=6, sticky="w", padx=5, pady=2)
-        ttk.Label(format_frame, text="輸出格式 (至少一種):").pack(side=tk.LEFT, padx=(0, 6))
-        self.export_format_checks = {}
-        for fmt, label in (("srt", "SRT (.srt)"), ("lrc", "LRC (.lrc)"), ("vtt", "VTT (.vtt)")):
-            var = tk.BooleanVar(value=(fmt == "srt"))
-            check = ttk.Checkbutton(format_frame, text=label, variable=var, command=lambda f=fmt: self._on_export_format_toggled(f))
-            check.pack(side=tk.LEFT, padx=(0, 10))
-            self.export_format_vars[fmt] = var
-            self.export_format_checks[fmt] = check
-        CreateToolTip(format_frame, "未勾選 SRT 時，最終不輸出 .srt，但暫存標準主字幕仍保留供續傳與重新合併。")
-
-        # --- 3. 設定轉錄與翻譯規則 ---
-        self.prompt_frame = ttk.LabelFrame(main_frame, text=" 3. 設定轉錄與翻譯規則 ", padding="3")
-        self.prompt_frame.pack(fill=tk.X, padx=5, pady=5)
-        prompt_actions = ttk.Frame(self.prompt_frame)
-        prompt_actions.pack(fill=tk.X, padx=4, pady=(2, 4))
-        self.restore_default_button = ttk.Button(prompt_actions, text="恢復預設提示語", command=self._restore_default_prompt)
-        self.restore_default_button.pack(side=tk.LEFT, padx=8)
-
-        notebook = ttk.Notebook(self.prompt_frame, height=172)
-        notebook.pack(fill=tk.X, expand=False)
-
-        tab1 = ttk.Frame(notebook, padding="5")
-        notebook.add(tab1, text='主要規則')
-        self.main_rules_text = scrolledtext.ScrolledText(tab1, wrap=tk.WORD, height=5, font=(self.preferred_font, 10))
-        self.main_rules_text.pack(fill=tk.BOTH, expand=True)
-        self.main_rules_text.insert(tk.END, DEFAULT_PROMPT_TEMPLATE.strip())
-        CreateToolTip(self.main_rules_text, "請勿刪除或修改大括號 {} 內的佔位符，否則可能導致程式無法正常運作。")
-
-        tab2 = ttk.Frame(notebook, padding="5")
-        notebook.add(tab2, text='進階設定')
-        self._prompt_notebook, self._advanced_settings_tab = notebook, tab2
-        tab2.columnconfigure(0, weight=1)
-        top_settings_frame = ttk.Frame(tab2)
-        top_settings_frame.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 5))
-        ttk.Label(top_settings_frame, text="目標語言 (必填):").pack(side=tk.LEFT, padx=(0, 5))
-        self.language_var = tk.StringVar(value="繁體中文")
-        self.language_entry = ttk.Combobox(top_settings_frame, textvariable=self.language_var,
-                                           values=LANGUAGE_PRESETS, width=18)
-        self.language_entry.pack(side=tk.LEFT, pady=2)
-        self._preflight_anchors["language"] = (self.language_entry, ttk.Label(top_settings_frame, foreground="#b00020"))
-        CreateToolTip(self.language_entry, "最終字幕的語言。例如輸入繁體中文會將字幕翻譯成繁體中文")
-        ttk.Label(top_settings_frame, text="單行字數上限:").pack(side=tk.LEFT, padx=(15, 5))
+    def _create_advanced_parameters(self, parent):
+        group = ttk.LabelFrame(parent, text="字幕與請求", padding=6)
+        group.pack(fill=tk.X, pady=(0, 6))
+        group.columnconfigure(1, weight=1)
+        group.columnconfigure(3, weight=1)
         self.max_chars_var = tk.StringVar(value="16")
         validate_cmd = self.master.register(self._validate_numeric_input)
-        self.max_chars_entry = ttk.Entry(top_settings_frame, textvariable=self.max_chars_var, width=10, validate="key", validatecommand=(validate_cmd, '%P'))
-        self.max_chars_entry.pack(side=tk.LEFT)
+        self.max_chars_entry = self._labeled_entry(group, "單行字數上限", self.max_chars_var, 0, width=8,
+                                                   validate="key", validatecommand=(validate_cmd, "%P"))
+        self.chunk_duration_entry = self._labeled_entry(group, "分段時長（秒）", self.chunk_duration_var, 0, 2, width=8)
+        self.workers_entry = self._labeled_entry(group, "併發數", self.workers_var, 1, width=8)
+        self.rpm_entry = self._labeled_entry(group, "每分鐘請求數", self.rpm_var, 1, 2, width=8)
+        CreateToolTip(self.chunk_duration_entry, "每段音訊最多幾秒。較長的音訊會分成多段送出。")
+        CreateToolTip(self.workers_entry, "同時處理多少段音訊。區段清單目前依序處理。")
+        CreateToolTip(self.rpm_entry, "每分鐘可送出的請求上限。")
 
-        terms_frame_text = "人名或術語（格式：原文 = 對應翻譯 (= 性別)）"
-        terms_frame = ttk.LabelFrame(tab2, text=terms_frame_text, padding="4")
-        terms_frame.grid(row=1, column=0, columnspan=2, sticky='ew')
+        formats = ttk.Frame(group)
+        formats.grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(formats, text="輸出格式").pack(side=tk.LEFT, padx=(0, 8))
+        for fmt in EXPORT_FORMATS:
+            var = tk.BooleanVar(value=(fmt == "srt"))
+            check = ttk.Checkbutton(formats, text=f"{fmt.upper()} (.{fmt})", variable=var,
+                                    command=lambda f=fmt: self._on_export_format_toggled(f))
+            check.pack(side=tk.LEFT, padx=(0, 10))
+            self.export_format_vars[fmt] = var
+            self._task_inputs.append(check)
+        CreateToolTip(formats, "未選 SRT 時，仍會保留暫存字幕供續傳與重新合併。")
+        self._task_inputs.extend((self.max_chars_entry, self.chunk_duration_entry, self.workers_entry, self.rpm_entry))
+
+    def _create_prompt_controls(self, parent):
+        prompt = ttk.LabelFrame(parent, text="用戶自訂系統提示語", padding=6)
+        prompt.pack(fill=tk.X, pady=(0, 6))
+        self.main_rules_text = scrolledtext.ScrolledText(prompt, wrap=tk.WORD, height=6, width=1,
+                                                         font=(self.preferred_font, 10))
+        self.main_rules_text.pack(fill=tk.X)
+        self.main_rules_text.insert(tk.END, DEFAULT_PROMPT_TEMPLATE.strip())
+        CreateToolTip(self.main_rules_text, "編輯字幕產出規則。請保留大括號 {} 內的佔位符。")
+        self.restore_default_button = ttk.Button(prompt, text="恢復預設提示語", command=self._restore_default_prompt)
+        self.restore_default_button.pack(anchor="w", pady=(4, 0))
+
+        terms_frame = ttk.LabelFrame(parent, text="術語表", padding=6)
+        terms_frame.pack(fill=tk.X, pady=(0, 6))
         terms_frame.columnconfigure(0, weight=1)
         tree_frame = ttk.Frame(terms_frame)
         tree_frame.grid(row=0, column=0, sticky='ew')
@@ -1106,15 +1068,12 @@ class TranscriptionApp:
         self.import_terms_button = ttk.Button(self.term_button_frame, text="匯入術語表", command=self._import_terms_from_txt); self.import_terms_button.pack(side=tk.LEFT, padx=4)
         self.export_terms_button = ttk.Button(self.term_button_frame, text="匯出術語表", command=self._export_terms_to_txt); self.export_terms_button.pack(side=tk.LEFT, padx=4)
 
-        # --- 4. 工具箱：區段清單為主流程 ---
-        self.toolbox_section = CollapsibleFrame(main_frame, text="4. 工具箱｜區段清單 / 反查（固定展開）", expanded=True)
-        self.toolbox_section.pack(fill=tk.X, padx=5, pady=5, anchor="n")
-        toolbox_content = self.toolbox_section.content_frame
-        self.toolbox_notebook = ttk.Notebook(toolbox_content)
-        self.toolbox_notebook.pack(fill=tk.BOTH, expand=True)
+        self._task_inputs.extend((self.restore_default_button, self.add_term_button, self.edit_term_button,
+                                  self.remove_term_button, self.import_terms_button))
 
-        tab_segments = ttk.Frame(self.toolbox_notebook, padding="8")
-        self.toolbox_notebook.add(tab_segments, text="區段清單")
+    def _create_segment_controls(self, parent):
+        tab_segments = ttk.LabelFrame(parent, text="區段清單", padding=6)
+        tab_segments.pack(fill=tk.X, pady=(0, 6))
         tab_segments.columnconfigure(0, weight=1)
         ttk.Label(tab_segments, text="開始轉錄會依照此清單執行。選檔後會自動加入一筆『整部影片』，可刪除或修改成只跑需要的片段。", font=(self.preferred_font, 9)).grid(row=0, column=0, sticky="w", pady=(0, 5))
 
@@ -1133,13 +1092,11 @@ class TranscriptionApp:
         self.multi_label_entry = ttk.Entry(manual_frame, textvariable=self.multi_label_var, width=18)
         self.multi_label_entry.grid(row=0, column=5, padx=(0, 8), sticky="ew")
         self.add_manual_segment_button = ttk.Button(manual_frame, text="加入新區段", command=self._add_segment_from_manual)
-        self.add_manual_segment_button.grid(row=0, column=6, padx=(0, 4))
+        self.add_manual_segment_button.grid(row=1, column=1, sticky="w", pady=(4, 0))
         self.apply_segment_button = ttk.Button(manual_frame, text="套用到選定", command=self._apply_manual_to_selected_segment)
-        self.apply_segment_button.grid(row=0, column=7, padx=(0, 4))
-        # 舊版狀態切換函式會參照 edit_segment_button；以套用按鈕作為同義按鈕，避免啟動時 AttributeError。
-        self.edit_segment_button = self.apply_segment_button
+        self.apply_segment_button.grid(row=1, column=3, sticky="w", pady=(4, 0))
         self.segment_example_button = ttk.Button(manual_frame, text="格式範例", command=self._show_segment_format_example)
-        self.segment_example_button.grid(row=0, column=8)
+        self.segment_example_button.grid(row=1, column=5, sticky="w", pady=(4, 0))
 
         segment_frame = ttk.Frame(tab_segments)
         segment_frame.grid(row=2, column=0, sticky="nsew")
@@ -1171,8 +1128,18 @@ class TranscriptionApp:
         self.import_segments_button.pack(side=tk.LEFT, padx=5)
         self.export_segments_button = ttk.Button(segment_button_frame, text="匯出區段txt", command=self._export_segments_to_txt)
         self.export_segments_button.pack(side=tk.LEFT, padx=5)
-        # 舊名稱保留給 _set_ui_state 使用
-        self.add_segment_button = self.add_manual_segment_button
+        self._task_inputs.extend((self.multi_start_entry, self.multi_end_entry, self.multi_label_entry,
+                                  self.add_manual_segment_button, self.apply_segment_button, self.full_segment_button,
+                                  self.partial_transcribe_button, self.remove_segment_button,
+                                  self.clear_segments_button, self.import_segments_button))
+
+    def _create_toolbox(self):
+        self.toolbox_window = tk.Toplevel(self.master)
+        self.toolbox_window.withdraw()
+        self.toolbox_window.title("工具箱")
+        self.toolbox_notebook = ttk.Notebook(self.toolbox_window)
+        self.toolbox_notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=8)
+        self.toolbox_window.protocol("WM_DELETE_WINDOW", self.toolbox_window.withdraw)
 
         tab_lookup = ttk.Frame(self.toolbox_notebook, padding="8")
         self.toolbox_notebook.add(tab_lookup, text="反查工具")
@@ -1224,42 +1191,105 @@ class TranscriptionApp:
         self.conversion_lrc_check.pack(side=tk.LEFT, padx=(0, 10))
         self.conversion_vtt_check = ttk.Checkbutton(convert_option_frame, text="VTT (.vtt)", variable=self.conversion_vtt_var)
         self.conversion_vtt_check.pack(side=tk.LEFT, padx=(0, 16))
-        ttk.Label(convert_option_frame, text="輸出目錄：沿用上方「輸出目錄」設定（留空＝各來源資料夾）").pack(side=tk.LEFT)
+        ttk.Label(convert_option_frame, text="輸出使用設定頁的輸出目錄，留空時使用各來源資料夾。").pack(side=tk.LEFT)
 
         convert_action_frame = ttk.Frame(tab_convert)
         convert_action_frame.grid(row=4, column=0, sticky="ew", pady=(0, 4))
-        self.conversion_browse_button = ttk.Button(convert_action_frame, text="選擇輸出目錄...", command=self._select_output_dir)
+        self.conversion_browse_button = ttk.Button(convert_action_frame, text="選擇輸出目錄...",
+                                                  command=lambda: self._select_output_dir(self.toolbox_window))
         self.conversion_browse_button.pack(side=tk.LEFT, padx=(0, 6))
         self.conversion_start_button = ttk.Button(convert_action_frame, text="開始轉換", command=self._start_offline_conversion)
         self.conversion_start_button.pack(side=tk.LEFT, padx=4)
         self.conversion_result_label = ttk.Label(convert_action_frame, textvariable=self.conversion_result_var, foreground="blue")
         self.conversion_result_label.pack(side=tk.LEFT, padx=10)
 
-        # --- 5. 執行與日誌 ---
-        action_frame = ttk.Frame(main_frame, padding="5")
-        action_frame.pack(fill=tk.X, padx=5, pady=5)
-        self.export_button = ttk.Button(action_frame, text="匯出設定檔 (.json)", command=self._export_settings)
-        self.export_button.pack(side=tk.RIGHT, padx=2)
-        self.import_button = ttk.Button(action_frame, text="匯入設定檔 (.json)", command=self._import_settings)
-        self.import_button.pack(side=tk.RIGHT, padx=2)
-        self.start_button = ttk.Button(action_frame, text="開始轉錄", command=self._start_transcription)
-        self.start_button.pack(side=tk.LEFT, padx=(0, 5))
-        CreateToolTip(self.start_button, "依照上方『區段清單』轉錄。預設是整部影片；若刪掉等待/中場/片尾，就只跑保留區段。")
-        self.merge_button = ttk.Button(action_frame, text="僅重新合併SRT", command=self._check_and_start_merge)
-        self.merge_button.pack(side=tk.LEFT, padx=5)
-        CreateToolTip(self.merge_button, "不呼叫 API，只依照目前區段清單，把對應的 absolute SRT 重合成 selected SRT。")
-        self.stop_button = ttk.Button(action_frame, text="中止任務", command=self._stop_transcription, style="Stop.TButton", state=tk.DISABLED)
-        self.stop_button.pack(side=tk.LEFT, padx=5)
-        CreateToolTip(self.stop_button, "強制停止目前執行中的轉錄、上傳或重試等待（已完成的分段會保留於暫存資料夾）。")
-        self.status_var = tk.StringVar(value="狀態: 準備就緒")
-        self.status_label = ttk.Label(action_frame, textvariable=self.status_var)
-        self.status_label.pack(side=tk.LEFT, padx=10, fill=tk.X, expand=True)
+        self._task_inputs.append(self.conversion_browse_button)
 
-        log_frame = ttk.LabelFrame(main_frame, text=" 即時日誌 ", padding="10")
-        log_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
-        self.log_text = scrolledtext.ScrolledText(log_frame, wrap=tk.WORD, height=14, font=("Courier New", 10), state=tk.DISABLED)
+    def _create_settings_page(self):
+        self.settings_window = tk.Toplevel(self.master)
+        self.settings_window.withdraw()
+        self.settings_window.title("設定")
+        self.settings_window.transient(self.master)
+        self.settings_window.protocol("WM_DELETE_WINDOW", self.settings_window.withdraw)
+        form = ttk.Frame(self.settings_window, padding=12)
+        form.pack(fill=tk.BOTH, expand=True)
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
+        self.custom_endpoint_check = ttk.Checkbutton(form, text="使用自訂端點", variable=self.use_custom_endpoint_var,
+                                                     command=self._on_custom_endpoint_toggle)
+        self.custom_endpoint_check.grid(row=0, column=0, columnspan=4, sticky="w")
+        self.base_url_entry = self._labeled_entry(form, "Base URL", self.custom_base_url_var, 1, width=36, state="disabled")
+        self.base_url_entry.grid_configure(columnspan=3)
+        self._anchor_preflight("base_url", self.base_url_entry, form, row=2, column=1, columnspan=3)
+
+        self.temp_dir_entry = self._labeled_entry(form, "暫存資料夾", self.temp_dir_var, 3)
+        self.temp_dir_entry.grid_configure(columnspan=3)
+        self.output_dir_entry = self._labeled_entry(form, "輸出目錄預設值", self.output_dir_var, 4)
+        self.output_dir_entry.grid_configure(columnspan=2)
+        self.output_dir_button = ttk.Button(form, text="瀏覽…", command=lambda: self._select_output_dir(self.settings_window))
+        self.output_dir_button.grid(row=4, column=3, sticky="e", padx=(8, 0))
+
+        self.correction_threshold_entry = self._labeled_entry(form, "修正閾值", self.correction_threshold_var, 5, width=8)
+        self.overlap_tolerance_entry = self._labeled_entry(form, "重疊容忍（秒）", self.overlap_tolerance_var, 5, 2, width=8)
+        self.truncation_threshold_entry = self._labeled_entry(form, "結尾空白閾值（秒）", self.truncation_threshold_var, 6, width=8)
+        self.empty_abort_threshold_entry = self._labeled_entry(form, "連續空值中止閾值", self.empty_abort_threshold_var, 6, 2, width=8)
+        CreateToolTip(self.correction_threshold_entry, "嚴重修正次數達到此閾值時會重跑該段。")
+        CreateToolTip(self.overlap_tolerance_entry, "字幕時間允許重疊的秒數。負數會停用檢查。")
+        CreateToolTip(self.truncation_threshold_entry, "結尾空白超過此秒數會提示可疑截斷。0 會停用。")
+        CreateToolTip(self.empty_abort_threshold_entry, "連續收到空白回應達到此數量會中止。0 會停用。")
+
+        ttk.Label(form, text="續傳策略").grid(row=7, column=0, sticky="w", pady=3)
+        self.batch_resume_combo = ttk.Combobox(form, textvariable=self.batch_resume_var, state="readonly", width=12,
+                                               values=("自動偵測", "恢復任務", "重新開始"))
+        self.batch_resume_combo.grid(row=7, column=1, sticky="w")
+        CreateToolTip(self.batch_resume_combo, "恢復任務會沿用已完成的區段。重新開始會在刪除暫存前詢問。")
+
+        checks = ttk.Frame(form)
+        checks.grid(row=8, column=0, columnspan=4, sticky="w", pady=4)
+        for text, variable in (("啟用 SRT 轉錄情況報告", self.enable_report_var),
+                               ("保留 Prompt 檔案", self.keep_prompt_var),
+                               ("保留區段音訊檔", self.keep_partial_audio_var)):
+            check = ttk.Checkbutton(checks, text=text, variable=variable)
+            check.pack(anchor="w")
+            self._task_inputs.append(check)
+
+        actions = ttk.Frame(form)
+        actions.grid(row=9, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        self.merge_button = ttk.Button(actions, text="僅重新合併SRT", command=self._check_and_start_merge)
+        self.merge_button.pack(side=tk.LEFT)
+        CreateToolTip(self.merge_button, "使用目前區段清單和暫存字幕重新合併，無需連線。")
+        self.import_button = ttk.Button(actions, text="匯入設定檔…", command=self._import_settings)
+        self.import_button.pack(side=tk.LEFT, padx=6)
+        ttk.Button(actions, text="匯出設定檔…", command=self._export_settings).pack(side=tk.LEFT)
+        ttk.Button(actions, text="關閉", command=self.settings_window.withdraw).pack(side=tk.RIGHT)
+        self._task_inputs.extend((self.custom_endpoint_check, self.base_url_entry, self.temp_dir_entry,
+                                  self.output_dir_entry, self.output_dir_button, self.correction_threshold_entry,
+                                  self.overlap_tolerance_entry, self.truncation_threshold_entry,
+                                  self.empty_abort_threshold_entry, self.batch_resume_combo, self.merge_button,
+                                  self.import_button))
+
+    def _open_settings(self):
+        self.settings_window.deiconify()
+        self.settings_window.lift()
+
+    def _create_output_controls(self, parent):
+        result = ttk.Frame(parent)
+        result.pack(fill=tk.X)
+        ttk.Label(result, text="輸出到").pack(side=tk.LEFT, padx=(0, 8))
+        self.output_location_var = tk.StringVar()
+        self.result_dir_button = ttk.Button(result, text="更改輸出位置…", style="Link.TButton", command=self._select_output_dir)
+        self.result_dir_button.pack(side=tk.RIGHT, padx=(8, 0))
+        self.output_location_entry = ttk.Entry(result, textvariable=self.output_location_var, state="readonly", width=1)
+        self.output_location_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._task_inputs.append(self.result_dir_button)
+
+        self.status_var = tk.StringVar(value="狀態：準備就緒")
+        ttk.Label(parent, textvariable=self.status_var).pack(fill=tk.X, pady=(4, 2))
+        log_frame = ttk.LabelFrame(parent, text="即時日誌", padding=6)
+        log_frame.pack(fill=tk.BOTH, expand=True)
+        self.log_text = scrolledtext.ScrolledText(log_frame, wrap=tk.WORD, height=3, width=1,
+                                                  font=("Courier New", 10), state=tk.DISABLED)
         self.log_text.pack(fill=tk.BOTH, expand=True)
-        self._process_log_queue()
 
     def _get_display_path(self, path):
         if len(path) > 75:
@@ -1290,15 +1320,29 @@ class TranscriptionApp:
         if self.batch_model.add_paths(sources.paths, queue_only=sources.queue_only):
             self._source_selection_changed()
 
-    def _select_output_dir(self):
+    def _select_output_dir(self, parent=None):
         initial = self.output_dir_var.get().strip()
-        kwargs = {"title": "選擇 SRT 與報告輸出目錄"}
+        kwargs = {"title": "選擇字幕與轉錄情況報告的輸出目錄", "parent": parent or self.master}
         if initial and os.path.isdir(initial):
             kwargs["initialdir"] = initial
         d = filedialog.askdirectory(**kwargs)
         if d:
             self.output_dir_var.set(os.path.normpath(d))
             self._save_config_file(silent=True)
+
+    def _refresh_output_location(self, *_):
+        configured = self.output_dir_var.get().strip()
+        if configured:
+            location = os.path.abspath(configured)
+        else:
+            directories = {os.path.dirname(os.path.abspath(path)) for path in self.batch_model.paths()}
+            if len(directories) == 1:
+                location = directories.pop()
+            elif directories:
+                location = f"各來源資料夾（{len(directories)} 處）"
+            else:
+                location = "來源資料夾"
+        self.output_location_var.set(location)
 
     def _set_default_full_segment_from_file(self):
         """選檔後自動把整部影片加入區段清單，整部轉錄與局部轉錄共用同一流程。"""
@@ -1323,71 +1367,21 @@ class TranscriptionApp:
         return P.isdigit() or P == ""
 
     def _set_ui_state(self, state):
-        widgets_to_toggle = [
-            self.browse_button, self.language_entry, self.max_chars_entry, 
-            self.restore_default_button,
-            self.add_term_button, self.edit_term_button, self.remove_term_button, 
-            self.api_key_entry, self.model_name_entry, self.refresh_models_button, self.chunk_duration_entry,
-            self.temp_dir_entry, self.output_dir_entry, self.output_dir_button,
-            self.correction_threshold_entry, self.overlap_tolerance_entry,
-            self.truncation_threshold_entry, self.workers_entry, self.rpm_entry, 
-            self.custom_endpoint_check, self.base_url_entry,
-            self.report_check, self.keep_prompt_check,
-            self.merge_button, self.import_button, self.export_button, 
-            self.main_rules_text, self.import_terms_button, self.export_terms_button,
-            self.keep_partial_audio_check,
-            self.empty_abort_threshold_entry,
-            self.toolbox_section.toggle_button,
-            self.lookup_time_entry, self.lookup_chunk_duration_entry, self.calculate_button,
-            self.full_segment_button,
-            self.add_segment_button, self.edit_segment_button, self.remove_segment_button, self.clear_segments_button,
-            self.import_segments_button, self.export_segments_button,
-            self.multi_start_entry, self.multi_end_entry, self.multi_label_entry,
-            self.add_manual_segment_button, self.segment_example_button
-        ]
-        widgets_to_toggle.extend([
-            self.batch_add_folder_button, self.batch_move_up_button,
-            self.batch_move_down_button, self.batch_remove_button, self.batch_clear_button,
-            self.batch_recursive_check, self.batch_resume_combo,
-            self.conversion_add_files_button, self.conversion_add_folder_button,
-            self.conversion_remove_button, self.conversion_clear_button,
-            self.conversion_recursive_check, self.conversion_lrc_check, self.conversion_vtt_check,
-            self.conversion_browse_button, self.conversion_start_button,
-            *self.export_format_checks.values(),
-        ])
-        for widget in widgets_to_toggle:
-            if widget is None:
-                continue
-            try:
-                widget.configure(state=state)
-            except (tk.TclError, AttributeError):
-                pass
-        if state == tk.NORMAL:
+        idle = state == tk.NORMAL
+        for widget in self._task_inputs:
+            widget.state(("!disabled" if idle else "disabled",))
+        self.main_rules_text.configure(state=state)
+        for entry in (*self.start_time_entries.values(), *self.end_time_entries.values()):
+            entry.configure(state=state)
+        if idle:
+            self.stop_button.grid_remove()
+            self.start_button.grid()
             self._on_custom_endpoint_toggle()
-            try:
-                self.batch_resume_combo.configure(state="readonly")
-            except (tk.TclError, AttributeError):
-                pass
-            try:
-                self.stop_button.configure(state=tk.DISABLED, text="中止任務")
-            except (tk.TclError, AttributeError):
-                pass
             self._refresh_source_view()
         else:
-            try:
-                self.base_url_entry.configure(state=tk.DISABLED)
-            except (tk.TclError, AttributeError):
-                pass
-            try:
-                self.stop_button.configure(state=tk.NORMAL, text="中止任務")
-            except (tk.TclError, AttributeError):
-                pass
-        
-        for entry in self.start_time_entries.values():
-            entry.configure(state=state)
-        for entry in self.end_time_entries.values():
-            entry.configure(state=state)
-        self.partial_transcribe_button.configure(state=state if self.full_file_path else tk.DISABLED)
+            self.start_button.grid_remove()
+            self.stop_button.configure(state=tk.NORMAL, text="中止任務")
+            self.stop_button.grid()
 
         if state == tk.DISABLED:
             self.terms_tree.unbind("<Control-v>")
@@ -1463,6 +1457,9 @@ class TranscriptionApp:
             ("language", self.language_var),
         ):
             var.trace_add("write", lambda *_, field=field: self._clear_preflight_issue(field))
+        self.output_dir_var.trace_add("write", self._refresh_output_location)
+        self.file_path_var.trace_add("write", self._refresh_output_location)
+        self._refresh_output_location()
         # 焦點移動也可能由校驗觸發；模型清單只由輸入防抖或明確操作取得。
         self.api_key_entry.bind("<Return>", lambda e: self._trigger_fetch_models(manual=False))
         self.base_url_entry.bind("<Return>", lambda e: self._trigger_fetch_models(manual=False))
@@ -1556,8 +1553,10 @@ class TranscriptionApp:
             self.status_var.set(f"狀態: 已載入 {len(models)} 個可用模型")
 
     def _on_custom_endpoint_toggle(self):
-        state = "normal" if self.use_custom_endpoint_var.get() else "disabled"
-        self.base_url_entry.config(state=state)
+        custom = self.use_custom_endpoint_var.get()
+        self.base_url_entry.configure(state=tk.NORMAL if custom and not self.is_running else tk.DISABLED)
+        source = "自訂端點" if custom else "官方端點"
+        self.service_source_var.set(f"服務來源：{source}")
 
     def _on_text_modified(self, event=None):
         if self.main_rules_text.edit_modified():
@@ -1899,10 +1898,7 @@ class TranscriptionApp:
         if field is not None and field != active_field:
             return
         _, label = self._preflight_anchors[active_field]
-        if active_field == "language":
-            label.pack_forget()
-        else:
-            label.grid_remove()
+        label.grid_remove()
         outline.destroy()
         self._preflight_feedback = None
 
@@ -1913,11 +1909,9 @@ class TranscriptionApp:
             return
         widget, label = self._preflight_anchors[issue.field]
         label.configure(text=f"{issue.reason}。{issue.action}")
-        if issue.field == "language":
-            self._prompt_notebook.select(self._advanced_settings_tab)
-            label.pack(side=tk.LEFT, after=widget, padx=5)
-        else:
-            label.grid()
+        if issue.field == "base_url":
+            self._open_settings()
+        label.grid()
 
         # 原生 ttk 佈景可能忽略邊框顏色，以輸入框下方的色塊呈現紅框。
         outline = tk.Frame(widget.master, background="#b00020")
@@ -1925,22 +1919,14 @@ class TranscriptionApp:
         outline.lower(widget)
         self._preflight_feedback = issue.field, outline
         self.master.update_idletasks()
-        canvas = self._main_canvas
-        visible_top = canvas.canvasy(0)
-        top = min(w.winfo_rooty() for w in (widget, label)) - canvas.winfo_rooty()
-        bottom = max(w.winfo_rooty() + w.winfo_height() for w in (widget, label)) - canvas.winfo_rooty()
-        if top < 2 or bottom > canvas.winfo_height() - 2:
-            canvas.yview_moveto((visible_top + top - 8) / canvas.bbox("all")[3])
         widget.focus_set()
 
     def _start_batch_transcription(self, sources):
         files = sources.paths
         if not self._check_task_preflight("batch", sources=sources):
             return
-        formats = self._selected_export_formats()
         strategy = self.batch_resume_var.get()
-        confirmation = f"檔案數：{len(files)}\n輸出格式：{', '.join(formats)}\n續傳策略：{strategy}"
-        if not messagebox.askyesno("確認批量轉錄", confirmation + "\n\n是否開始？"):
+        if strategy == "重新開始" and not self._confirm_recreate():
             return
         collisions = find_output_stem_collisions(files, self.output_dir_var.get().strip())
         if collisions:
@@ -2220,6 +2206,8 @@ class TranscriptionApp:
 
 
     def _load_selected_segment_to_inputs(self, event=None):
+        if self.is_running:
+            return
         selected = self.segment_tree.selection()
         if not selected:
             return
@@ -2366,20 +2354,12 @@ class TranscriptionApp:
             found = False
         if not found:
             return "new_task"
-        msg = (
-            "在暫存資料夾中偵測到與此來源檔案相關的區段清單暫存檔。\n\n"
-            "恢復任務：已經存在的 absolute/partial SRT 會跳過，只補缺少的小段。\n"
-            "重新開始：刪除目前區段清單對應的小段暫存檔後重跑。\n\n"
-            "您想要如何處理？"
-        )
-        buttons = ["恢復任務", "重新開始(刪除目前區段暫存檔)", "取消"]
-        choice = CustomMessageBox(self.master, "偵測到區段清單暫存檔", msg, buttons).result
-        if choice == "恢復任務":
+        if self.batch_resume_var.get() != "重新開始":
             return "resume"
-        elif choice == "重新開始(刪除目前區段暫存檔)":
-            return "recreate"
-        else:
-            return "cancel"
+        return "recreate" if self._confirm_recreate() else "cancel"
+
+    def _confirm_recreate(self):
+        return messagebox.askyesno("確認重新開始", "重新開始會刪除此任務的既有暫存。確定要繼續嗎？")
 
     def _start_transcription(self, merge_only=False, summarize_only=False, log_file_to_summarize=None):
         if merge_only and not summarize_only:
@@ -2676,14 +2656,14 @@ class TranscriptionApp:
                         elif getattr(self, 'is_multi_task', False): final_message = "多區段轉錄與合併已成功完成。"
                         elif self.transcription_actually_performed: final_message = "轉錄程序已成功完成。"
                         else: final_message = "已完成檢查，所有區塊先前均已處理完成，故未執行新的轉錄。"
-                        messagebox.showinfo("任務完成", final_message)
-                        self.status_var.set("狀態：任務結束")
+                        self.status_var.set(final_message)
+                        self.log(final_message)
                     self.is_batch_task = False
         except queue.Empty: pass
         self.master.after(100, self._process_log_queue)
 
     def _import_settings(self):
-        f = filedialog.askopenfilename(title="匯入設定檔", filetypes=[("JSON 檔", "*.json")])
+        f = filedialog.askopenfilename(parent=self.settings_window, title="匯入設定檔", filetypes=[("JSON 檔", "*.json")])
         if not f: return
         try:
             with open(f, "r", encoding="utf-8") as jf: data = json.load(jf)
@@ -2744,7 +2724,8 @@ class TranscriptionApp:
         }
 
     def _export_settings(self):
-        f = filedialog.asksaveasfilename(title="匯出設定檔",defaultextension=".json", filetypes=[("JSON 檔", "*.json")])
+        f = filedialog.asksaveasfilename(parent=self.settings_window, title="匯出設定檔",
+                                        defaultextension=".json", filetypes=[("JSON 檔", "*.json")])
         if not f: return
         try:
             data = self._collect_settings_data()

@@ -254,16 +254,10 @@ class PreflightTests(unittest.TestCase):
         app._preflight_anchors = {}
         for field in ("api_key", "model_name", "base_url", "language"):
             widget, label = mock.Mock(), mock.Mock()
-            for element in (widget, label):
-                element.winfo_rooty.return_value = 10
-                element.winfo_height.return_value = 20
             app._preflight_anchors[field] = (widget, label)
         app.model_name_entry = app._preflight_anchors["model_name"][0]
-        app._prompt_notebook, app._advanced_settings_tab = mock.Mock(), mock.sentinel.advanced_tab
-        app._main_canvas = mock.Mock()
-        app._main_canvas.winfo_rooty.return_value = 0
-        app._main_canvas.winfo_height.return_value = 100
         app.master = mock.Mock()
+        app.settings_window = mock.Mock()
         app.start_button = _Widget()
         app.start_button.configure(state=gui.tk.NORMAL)
         app.log, app.refresh_models_button, app.status_var = mock.Mock(), mock.Mock(), mock.Mock()
@@ -311,11 +305,11 @@ class PreflightTests(unittest.TestCase):
                 widget, label = app._preflight_anchors[field]
                 widget.focus_set.assert_called_once()
                 self.assertIn(action, label.configure.call_args.kwargs["text"])
-                if field == "language":
-                    app._prompt_notebook.select.assert_called_once_with(app._advanced_settings_tab)
-                    label.pack.assert_called_once()
+                label.grid.assert_called_once()
+                if field == "base_url":
+                    app.settings_window.deiconify.assert_called_once()
                 else:
-                    label.grid.assert_called_once()
+                    app.settings_window.deiconify.assert_not_called()
                 self.assertEqual(self.outline.call_args.kwargs["background"], "#b00020")
                 self.assertIs(self.outline.return_value.place.call_args.kwargs["in_"], widget)
                 self.assertEqual(app.start_button.state, gui.tk.NORMAL)
@@ -445,8 +439,7 @@ class PreflightTests(unittest.TestCase):
                         input_file=app.full_file_path))
                     app._run_process = mock.Mock()
                     app._add_sources(raw)
-                    with mock.patch.object(gui.messagebox, "askyesno", return_value=True):
-                        app._start_transcription()
+                    app._start_transcription()
                     self.assertEqual(app._run_process.call_count, 1)
                     call = app._run_process.call_args
                     if queued_task:
@@ -504,6 +497,7 @@ class PromptSettingsTests(unittest.TestCase):
         app.settings_changed = False
         app.is_closing = False
         app.master = mock.Mock()
+        app.settings_window = mock.Mock()
         app.log = mock.Mock()
         app.file_path_var = _Var("")
         app.segment_tree = mock.Mock()
