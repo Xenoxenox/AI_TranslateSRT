@@ -255,6 +255,7 @@ def setup_logging(log_filename, verbose=False, log_queue=None):
     level = logging.DEBUG if verbose else logging.INFO
     for handler in logging.root.handlers[:]:
         logging.root.removeHandler(handler)
+        handler.close()
     handlers = [logging.FileHandler(log_filename, 'a', 'utf-8')]
     if log_queue:
         handlers.append(QueueHandler(log_queue))
@@ -265,6 +266,11 @@ def setup_logging(log_filename, verbose=False, log_queue=None):
     logging.getLogger("google.generativeai").setLevel(logging.INFO)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     logging.getLogger("google.api_core").setLevel(logging.WARNING)
+
+def _close_task_logging():
+    for handler in logging.root.handlers[:]:
+        logging.root.removeHandler(handler)
+        handler.close()
 
 try:
     from google import genai
@@ -1316,6 +1322,7 @@ def run_transcription_task(config, log_queue=None):
                 logging.info(f"已自動刪除本次執行的 Prompt 檔案: {prompt_filepath}")
             except OSError as e:
                 logging.warning(f"自動刪除 Prompt 檔案失敗: {e}")
+        _close_task_logging()
         return exit_code
 
 
@@ -1680,6 +1687,7 @@ def run_multi_partial_transcription_task(config, log_queue=None):
             except OSError as e:
                 logging.warning(f"自動刪除 Prompt 檔案失敗: {e}")
         logging.info(f"區段清單轉錄任務執行完畢。退出碼: {exit_code}")
+        _close_task_logging()
         return exit_code
 
 def run_partial_transcription_task(config, log_queue=None):
@@ -1784,6 +1792,7 @@ def run_partial_transcription_task(config, log_queue=None):
             except OSError as e:
                 logging.warning(f"自動刪除暫存音訊檔失敗: {e}")
         logging.info(f"局部轉錄任務執行完畢。退出碼: {exit_code}")
+        _close_task_logging()
         return exit_code
 
 def run_summarize_only_task(config, log_queue=None):
@@ -1799,7 +1808,7 @@ def run_summarize_only_task(config, log_queue=None):
         exit_code = 1
         logging.error(f"在僅摘要模式下建立 API 用戶端或生成報告時失敗: {e}")
     finally:
-        return exit_code
+        _close_task_logging()
 
 def _path_key(path):
     return os.path.normcase(os.path.abspath(path))

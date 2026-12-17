@@ -9,6 +9,7 @@ import queue
 import shutil
 import tempfile
 import unittest
+import logging
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
@@ -177,6 +178,26 @@ class NamingAndOverwriteTests(unittest.TestCase):
                 sorted(os.listdir(config.output_dir)), ["film.lrc", "film.srt", "film.vtt"]
             )
             self.assertIn("First", _read(os.path.join(config.output_dir, "film.srt")))
+
+    def test_task_closes_file_log_handler_before_returning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._base_config(tmp, merge_only=True)
+            backend.write_text_atomically(
+                os.path.join(config.temp_dir, "film_600s_chunk_001.srt"),
+                "1\n00:00:01,000 --> 00:00:02,000\nTest\n\n",
+            )
+            original_setup = backend.setup_logging
+            handlers = []
+
+            def capture_handlers(*args, **kwargs):
+                original_setup(*args, **kwargs)
+                handlers.extend(handler for handler in logging.root.handlers
+                                if isinstance(handler, logging.FileHandler))
+
+            with mock.patch.object(backend, "setup_logging", side_effect=capture_handlers):
+                self.assertEqual(backend.run_transcription_task(config), 0)
+            self.assertTrue(handlers)
+            self.assertTrue(all(handler.stream is None or handler.stream.closed for handler in handlers))
 
 
 class OfflineConversionTests(unittest.TestCase):
