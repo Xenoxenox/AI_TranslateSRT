@@ -34,6 +34,7 @@ from datetime import datetime, timedelta
 import time
 import multiprocessing
 from types import SimpleNamespace
+from typing import NamedTuple
 
 # 匯入重構後的後端任務模組 (請確保此檔案與主程式位於同一目錄)
 import transcribe_pro_v5_branch_04_branch_79 as backend_task
@@ -170,7 +171,6 @@ TASK_SNAPSHOT_NAME = "last_task.json"
 TASK_SNAPSHOT_CONNECTION_FIELDS = ("api_key", "custom_base_url", "use_custom_endpoint")
 GENDER_OPTIONS = ["未指定", "男", "女"]
 LANGUAGE_PRESETS = ["繁體中文", "简体中文", "日本語", "English"]
-DEFAULT_MODEL_OPTIONS = ["models/gemini-2.5-pro", "models/gemini-2.5-flash"]
 
 # --- 模板 ---
 DEFAULT_PROMPT_TEMPLATE = '''
@@ -784,6 +784,14 @@ class CustomMessageBox(tk.Toplevel):
 # ==============================================================================
 #  主應用程式
 # ==============================================================================
+class _PreflightIssue(NamedTuple):
+    """單一啟動阻擋原因，供介面選擇提示位置與修正文案。"""
+
+    field: str
+    reason: str
+    action: str
+
+
 class TranscriptionApp:
     def __init__(self, master):
         self.master = master
@@ -821,7 +829,8 @@ class TranscriptionApp:
         self.full_file_path = ""
         self._model_fetch_after_id = None
         self._model_fetch_seq = 0
-        self._last_fetched_models_key = None
+        self._model_catalogue = None
+        self._preflight_feedback = None
         self._save_config_after_id = None
         self._loading_settings = False
         self._last_task_snapshot = None
@@ -1063,66 +1072,77 @@ class TranscriptionApp:
         ttk.Label(params_frame, text="API Key:").grid(row=0, column=0, sticky="w", padx=5, pady=2)
         self.api_key_entry = ttk.Entry(params_frame, textvariable=self.api_key_var)
         self.api_key_entry.grid(row=0, column=1, columnspan=2, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.api_key_entry, "可直接輸入 Gemini API 金鑰，或使用環境變數 GEMINI_API_KEY 或 GOOGLE_API_KEY。\n輸入後將自動從上游獲取可用模型列表。")
+        CreateToolTip(self.api_key_entry, "請輸入目前服務來源的 API Key。輸入後會自動取得可用模型清單。")
         ttk.Label(params_frame, text="模型名稱:").grid(row=0, column=3, sticky="w", padx=5, pady=2)
         model_frame = ttk.Frame(params_frame)
         model_frame.grid(row=0, column=4, columnspan=2, sticky="ew", padx=5, pady=2)
-        self.model_name_entry = ttk.Combobox(model_frame, textvariable=self.model_name_var, values=DEFAULT_MODEL_OPTIONS)
-        self.model_name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.model_name_entry = ttk.Combobox(model_frame, textvariable=self.model_name_var)
+        self.model_name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2, pady=2)
         self.refresh_models_button = ttk.Button(model_frame, text="刷新", width=5, command=lambda: self._trigger_fetch_models(manual=True))
         self.refresh_models_button.pack(side=tk.RIGHT, padx=(4, 0))
         CreateToolTip(self.model_name_entry, "輸入 API Key 後會自動從上游拉取可用模型供選用，也可手動輸入模型名稱。")
         CreateToolTip(self.refresh_models_button, "立即從上游重新獲取可用模型列表")
 
         self.custom_endpoint_check = ttk.Checkbutton(params_frame, text="使用自訂端點", variable=self.use_custom_endpoint_var, command=self._on_custom_endpoint_toggle)
-        self.custom_endpoint_check.grid(row=1, column=0, sticky="w", padx=5, pady=2)
+        self.custom_endpoint_check.grid(row=2, column=0, sticky="w", padx=5, pady=2)
         self.base_url_entry = ttk.Entry(params_frame, textvariable=self.custom_base_url_var, state="disabled", width=40)
-        self.base_url_entry.grid(row=1, column=1, columnspan=5, sticky="ew", padx=5, pady=2)
+        self.base_url_entry.grid(row=2, column=1, columnspan=5, sticky="ew", padx=5, pady=2)
         CreateToolTip(self.base_url_entry, "中轉節點 Vertex AI 端點，例如：https://zenmux.ai/api/vertex-ai\n勾選後生效，留空則報錯。")
 
-        ttk.Label(params_frame, text="分段時長 (秒):").grid(row=2, column=0, sticky="w", padx=5, pady=2)
-        self.chunk_duration_entry = ttk.Entry(params_frame, textvariable=self.chunk_duration_var)
-        self.chunk_duration_entry.grid(row=2, column=1, sticky="ew", padx=5, pady=2)
-        CreateToolTip(self.chunk_duration_entry, "區段清單流程也會使用：每個區段超過此秒數時，會再切成小段送 API。")
-        ttk.Label(params_frame, text="暫存資料夾:").grid(row=2, column=2, sticky="w", padx=5, pady=2)
-        self.temp_dir_entry = ttk.Entry(params_frame, textvariable=self.temp_dir_var)
-        self.temp_dir_entry.grid(row=2, column=3, columnspan=3, sticky="ew", padx=5, pady=2)
+        self._preflight_anchors = {}
+        for field, widget, row, col, span in (
+            ("api_key", self.api_key_entry, 1, 1, 2),
+            ("model_name", self.model_name_entry, 1, 4, 2),
+            ("base_url", self.base_url_entry, 3, 1, 5),
+        ):
+            label = ttk.Label(params_frame, foreground="#b00020")
+            label.grid(row=row, column=col, columnspan=span, sticky="w", padx=5)
+            label.grid_remove()
+            self._preflight_anchors[field] = (widget, label)
 
-        ttk.Label(params_frame, text="輸出目錄:").grid(row=3, column=0, sticky="w", padx=5, pady=2)
+        ttk.Label(params_frame, text="分段時長 (秒):").grid(row=4, column=0, sticky="w", padx=5, pady=2)
+        self.chunk_duration_entry = ttk.Entry(params_frame, textvariable=self.chunk_duration_var)
+        self.chunk_duration_entry.grid(row=4, column=1, sticky="ew", padx=5, pady=2)
+        CreateToolTip(self.chunk_duration_entry, "區段清單流程也會使用：每個區段超過此秒數時，會再切成小段送 API。")
+        ttk.Label(params_frame, text="暫存資料夾:").grid(row=4, column=2, sticky="w", padx=5, pady=2)
+        self.temp_dir_entry = ttk.Entry(params_frame, textvariable=self.temp_dir_var)
+        self.temp_dir_entry.grid(row=4, column=3, columnspan=3, sticky="ew", padx=5, pady=2)
+
+        ttk.Label(params_frame, text="輸出目錄:").grid(row=5, column=0, sticky="w", padx=5, pady=2)
         self.output_dir_entry = ttk.Entry(params_frame, textvariable=self.output_dir_var)
-        self.output_dir_entry.grid(row=3, column=1, columnspan=4, sticky="ew", padx=5, pady=2)
+        self.output_dir_entry.grid(row=5, column=1, columnspan=4, sticky="ew", padx=5, pady=2)
         self.output_dir_button = ttk.Button(params_frame, text="瀏覽...", command=self._select_output_dir)
-        self.output_dir_button.grid(row=3, column=5, sticky="ew", padx=5, pady=2)
+        self.output_dir_button.grid(row=5, column=5, sticky="ew", padx=5, pady=2)
         CreateToolTip(self.output_dir_entry, "SRT 與 SRT轉錄情況報告的輸出目錄。\n留空 = 與輸入影音檔同目錄。")
 
-        ttk.Label(params_frame, text="修正閾值:").grid(row=4, column=0, sticky="w", padx=5, pady=2)
+        ttk.Label(params_frame, text="修正閾值:").grid(row=6, column=0, sticky="w", padx=5, pady=2)
         self.correction_threshold_entry = ttk.Entry(params_frame, textvariable=self.correction_threshold_var)
-        self.correction_threshold_entry.grid(row=4, column=1, sticky="ew", padx=5, pady=2)
+        self.correction_threshold_entry.grid(row=6, column=1, sticky="ew", padx=5, pady=2)
         CreateToolTip(self.correction_threshold_entry, "觸發自動重跑的嚴重修正次數閾值。")
-        ttk.Label(params_frame, text="重疊容忍 (秒):").grid(row=4, column=2, sticky="w", padx=5, pady=2)
+        ttk.Label(params_frame, text="重疊容忍 (秒):").grid(row=6, column=2, sticky="w", padx=5, pady=2)
         self.overlap_tolerance_entry = ttk.Entry(params_frame, textvariable=self.overlap_tolerance_var)
-        self.overlap_tolerance_entry.grid(row=4, column=3, sticky="ew", padx=5, pady=2)
+        self.overlap_tolerance_entry.grid(row=6, column=3, sticky="ew", padx=5, pady=2)
         CreateToolTip(self.overlap_tolerance_entry, "允許的字幕時間軸重疊容忍秒數。設為負數可關閉重疊偵測。")
-        ttk.Label(params_frame, text="結尾空白閾值 (秒):").grid(row=4, column=4, sticky="w", padx=5, pady=2)
+        ttk.Label(params_frame, text="結尾空白閾值 (秒):").grid(row=6, column=4, sticky="w", padx=5, pady=2)
         self.truncation_threshold_entry = ttk.Entry(params_frame, textvariable=self.truncation_threshold_var)
-        self.truncation_threshold_entry.grid(row=4, column=5, sticky="ew", padx=5, pady=2)
+        self.truncation_threshold_entry.grid(row=6, column=5, sticky="ew", padx=5, pady=2)
         CreateToolTip(self.truncation_threshold_entry, "區段清單流程也會套用。超過此秒數會在日誌提示可疑截斷；設為 0 可停用。")
 
-        ttk.Label(params_frame, text="連續空值中止閾值:").grid(row=5, column=0, sticky="w", padx=5, pady=2)
+        ttk.Label(params_frame, text="連續空值中止閾值:").grid(row=7, column=0, sticky="w", padx=5, pady=2)
         self.empty_abort_threshold_entry = ttk.Entry(params_frame, textvariable=self.empty_abort_threshold_var)
-        self.empty_abort_threshold_entry.grid(row=5, column=1, sticky="ew", padx=5, pady=2)
+        self.empty_abort_threshold_entry.grid(row=7, column=1, sticky="ew", padx=5, pady=2)
         CreateToolTip(self.empty_abort_threshold_entry, "連續收到 API 空白回應達到此次數就中止；設為 0 可關閉。")
-        ttk.Label(params_frame, text="併發數 (workers):").grid(row=5, column=2, sticky="w", padx=5, pady=2)
+        ttk.Label(params_frame, text="併發數 (workers):").grid(row=7, column=2, sticky="w", padx=5, pady=2)
         self.workers_entry = ttk.Entry(params_frame, textvariable=self.workers_var)
-        self.workers_entry.grid(row=5, column=3, sticky="ew", padx=5, pady=2)
+        self.workers_entry.grid(row=7, column=3, sticky="ew", padx=5, pady=2)
         CreateToolTip(self.workers_entry, "目前區段清單流程會依序處理小段；此欄保留給完整/後續併發流程。")
-        ttk.Label(params_frame, text="每分鐘請求數 (rpm):").grid(row=5, column=4, sticky="w", padx=5, pady=2)
+        ttk.Label(params_frame, text="每分鐘請求數 (rpm):").grid(row=7, column=4, sticky="w", padx=5, pady=2)
         self.rpm_entry = ttk.Entry(params_frame, textvariable=self.rpm_var)
-        self.rpm_entry.grid(row=5, column=5, sticky="ew", padx=5, pady=2)
+        self.rpm_entry.grid(row=7, column=5, sticky="ew", padx=5, pady=2)
         CreateToolTip(self.rpm_entry, "限制每分鐘 API 請求次數，區段清單流程也會使用。")
 
         check_frame = ttk.Frame(params_frame)
-        check_frame.grid(row=6, column=0, columnspan=6, sticky="w", padx=5, pady=2)
+        check_frame.grid(row=8, column=0, columnspan=6, sticky="w", padx=5, pady=2)
         self.report_check = ttk.Checkbutton(check_frame, text="啟用 SRT轉錄情況報告", variable=self.enable_report_var)
         self.report_check.pack(side=tk.LEFT, padx=(0, 10))
         self.keep_prompt_check = ttk.Checkbutton(check_frame, text="保留本次執行的 Prompt 檔案 (供偵錯用)", variable=self.keep_prompt_var)
@@ -1131,7 +1151,7 @@ class TranscriptionApp:
         self.keep_partial_audio_check.pack(side=tk.LEFT)
 
         format_frame = ttk.Frame(params_frame)
-        format_frame.grid(row=7, column=0, columnspan=6, sticky="w", padx=5, pady=2)
+        format_frame.grid(row=9, column=0, columnspan=6, sticky="w", padx=5, pady=2)
         ttk.Label(format_frame, text="輸出格式 (至少一種):").pack(side=tk.LEFT, padx=(0, 6))
         self.export_format_checks = {}
         for fmt, label in (("srt", "SRT (.srt)"), ("lrc", "LRC (.lrc)"), ("vtt", "VTT (.vtt)")):
@@ -1170,6 +1190,7 @@ class TranscriptionApp:
 
         tab2 = ttk.Frame(notebook, padding="5")
         notebook.add(tab2, text='進階設定')
+        self._prompt_notebook, self._advanced_settings_tab = notebook, tab2
         tab2.columnconfigure(0, weight=1)
         top_settings_frame = ttk.Frame(tab2)
         top_settings_frame.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 5))
@@ -1177,7 +1198,8 @@ class TranscriptionApp:
         self.language_var = tk.StringVar(value="繁體中文")
         self.language_entry = ttk.Combobox(top_settings_frame, textvariable=self.language_var,
                                            values=LANGUAGE_PRESETS, width=18)
-        self.language_entry.pack(side=tk.LEFT)
+        self.language_entry.pack(side=tk.LEFT, pady=2)
+        self._preflight_anchors["language"] = (self.language_entry, ttk.Label(top_settings_frame, foreground="#b00020"))
         CreateToolTip(self.language_entry, "最終字幕的語言。例如輸入繁體中文會將字幕翻譯成繁體中文")
         ttk.Label(top_settings_frame, text="單行字數上限:").pack(side=tk.LEFT, padx=(15, 5))
         self.max_chars_var = tk.StringVar(value="16")
@@ -1282,7 +1304,6 @@ class TranscriptionApp:
         self.export_segments_button.pack(side=tk.LEFT, padx=5)
         # 舊名稱保留給 _set_ui_state 使用
         self.add_segment_button = self.add_manual_segment_button
-        self.multi_transcribe_button = None
 
         tab_lookup = ttk.Frame(self.toolbox_notebook, padding="8")
         self.toolbox_notebook.add(tab_lookup, text="反查工具")
@@ -1364,7 +1385,6 @@ class TranscriptionApp:
         self.status_var = tk.StringVar(value="狀態: 準備就緒")
         self.status_label = ttk.Label(action_frame, textvariable=self.status_var)
         self.status_label.pack(side=tk.LEFT, padx=10, fill=tk.X, expand=True)
-        self.multi_transcribe_button = self.start_button
 
         log_frame = ttk.LabelFrame(main_frame, text=" 即時日誌 ", padding="10")
         log_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
@@ -1435,7 +1455,7 @@ class TranscriptionApp:
             self.correction_threshold_entry, self.overlap_tolerance_entry,
             self.truncation_threshold_entry, self.workers_entry, self.rpm_entry, 
             self.custom_endpoint_check, self.base_url_entry,
-            self.report_check, self.keep_prompt_check, self.start_button, 
+            self.report_check, self.keep_prompt_check,
             self.merge_button, self.import_button, self.export_button, 
             self.main_rules_text, self.import_terms_button, self.export_terms_button,
             self.keep_partial_audio_check,
@@ -1444,7 +1464,7 @@ class TranscriptionApp:
             self.lookup_time_entry, self.lookup_chunk_duration_entry, self.calculate_button,
             self.full_segment_button,
             self.add_segment_button, self.edit_segment_button, self.remove_segment_button, self.clear_segments_button,
-            self.import_segments_button, self.export_segments_button, self.multi_transcribe_button,
+            self.import_segments_button, self.export_segments_button,
             self.multi_start_entry, self.multi_end_entry, self.multi_label_entry,
             self.add_manual_segment_button, self.segment_example_button
         ]
@@ -1452,7 +1472,7 @@ class TranscriptionApp:
             self.mode_single_radio, self.mode_batch_radio,
             self.batch_add_files_button, self.batch_add_folder_button, self.batch_move_up_button,
             self.batch_move_down_button, self.batch_remove_button, self.batch_clear_button,
-            self.batch_recursive_check, self.batch_resume_combo, self.batch_start_button,
+            self.batch_recursive_check, self.batch_resume_combo,
             self.conversion_add_files_button, self.conversion_add_folder_button,
             self.conversion_remove_button, self.conversion_clear_button,
             self.conversion_recursive_check, self.conversion_lrc_check, self.conversion_vtt_check,
@@ -1562,55 +1582,48 @@ class TranscriptionApp:
             var.trace_add("write", self._set_settings_changed)
         for var in (self.api_key_var, self.use_custom_endpoint_var, self.custom_base_url_var):
             var.trace_add("write", self._schedule_auto_fetch_models)
-        self.api_key_entry.bind("<FocusOut>", lambda e: self._trigger_fetch_models(manual=False))
+        for field, var in (
+            ("api_key", self.api_key_var), ("model_name", self.model_name_var),
+            ("base_url", self.custom_base_url_var), ("base_url", self.use_custom_endpoint_var),
+            ("language", self.language_var),
+        ):
+            var.trace_add("write", lambda *_, field=field: self._clear_preflight_issue(field))
+        # 焦點移動也可能由校驗觸發；模型清單只由輸入防抖或明確操作取得。
         self.api_key_entry.bind("<Return>", lambda e: self._trigger_fetch_models(manual=False))
-        self.base_url_entry.bind("<FocusOut>", lambda e: self._trigger_fetch_models(manual=False))
         self.base_url_entry.bind("<Return>", lambda e: self._trigger_fetch_models(manual=False))
         self.main_rules_text.bind("<<Modified>>", self._on_text_modified)
 
     def _schedule_auto_fetch_models(self, *args, delay_ms=700):
         if self.is_closing:
             return
-        if self._model_fetch_after_id is not None:
-            try:
-                self.master.after_cancel(self._model_fetch_after_id)
-            except Exception:
-                pass
-            self._model_fetch_after_id = None
+        self._cancel_model_fetch()
+        if self._model_catalogue and self._model_catalogue[0] != self._connection_settings():
+            self._model_catalogue = None
+            self.model_name_entry.configure(values=())
         self._model_fetch_after_id = self.master.after(delay_ms, self._trigger_fetch_models)
+
+    def _cancel_model_fetch(self):
+        if self._model_fetch_after_id is not None:
+            self.master.after_cancel(self._model_fetch_after_id)
+            self._model_fetch_after_id = None
+
+    def _connection_settings(self):
+        base_url = self.custom_base_url_var.get().strip() if self.use_custom_endpoint_var.get() else None
+        return self.api_key_var.get().strip(), base_url
 
     def _trigger_fetch_models(self, manual=False):
         if self.is_closing:
             return
-        if self._model_fetch_after_id is not None:
-            try:
-                self.master.after_cancel(self._model_fetch_after_id)
-            except Exception:
-                pass
-            self._model_fetch_after_id = None
-
-        effective_key = (
-            self.api_key_var.get().strip()
-            or os.environ.get("GEMINI_API_KEY", "").strip()
-            or os.environ.get("GOOGLE_API_KEY", "").strip()
-        )
-        use_custom = self.use_custom_endpoint_var.get()
-        base_url = self.custom_base_url_var.get().strip() if use_custom else None
-
-        if not effective_key:
+        self._cancel_model_fetch()
+        cache_key = self._connection_settings()
+        issue = self._validate_connection(*cache_key)
+        if issue:
             if manual:
-                messagebox.showinfo("缺少 API Key", "請先輸入 API Key（或設定環境變數 GEMINI_API_KEY / GOOGLE_API_KEY）後再獲取模型列表。")
+                self._show_preflight_issue(issue)
             return
-        if use_custom and not base_url:
-            if manual:
-                messagebox.showerror("配置錯誤", "已勾選「使用自訂端點」，請先填寫 Base URL。")
+        if not manual and self._model_catalogue and self._model_catalogue[0] == cache_key:
             return
-        if not manual and len(effective_key) < 8:
-            return
-
-        cache_key = (effective_key, base_url)
-        if not manual and self._last_fetched_models_key == cache_key:
-            return
+        api_key, base_url = cache_key
 
         self._model_fetch_seq += 1
         req_id = self._model_fetch_seq
@@ -1621,7 +1634,7 @@ class TranscriptionApp:
 
         def _worker():
             try:
-                models = backend_task.list_available_models(api_key=effective_key, custom_base_url=base_url)
+                models = backend_task.list_available_models(api_key=api_key, custom_base_url=base_url)
                 self.master.after(0, lambda: self._on_models_fetched(req_id, cache_key, models, None, manual))
             except Exception as exc:
                 err_msg = str(exc)
@@ -1639,17 +1652,19 @@ class TranscriptionApp:
             )
         except (tk.TclError, AttributeError):
             pass
+        if cache_key != self._connection_settings():
+            return
 
         if error or not models:
-            if self._last_fetched_models_key == cache_key:
-                self._last_fetched_models_key = None
+            self._model_catalogue = None
+            self.model_name_entry.configure(values=())
             detail = error or "上游未回傳任何可用生成模型"
             self.log(f"[模型列表] 獲取可用模型失敗：{detail}")
             if manual:
                 messagebox.showwarning("獲取模型失敗", f"無法從上游獲取模型列表：\n{detail}")
             return
 
-        self._last_fetched_models_key = cache_key
+        self._model_catalogue = (cache_key, models)
         self.model_name_entry.configure(values=models)
         current = self.model_name_var.get().strip()
         if not current:
@@ -1787,9 +1802,8 @@ class TranscriptionApp:
 
     def _build_config_object(self, resume=False, recreate=False, merge_only=False, summarize_only=False, log_file=None):
         config = SimpleNamespace(); config.input_file = os.path.normpath(self.full_file_path) if self.full_file_path else None
-        config.api_key = self.api_key_var.get(); config.model_name = self.model_name_var.get()
-        config.custom_base_url = (self.custom_base_url_var.get().strip()
-                                  if self.use_custom_endpoint_var.get() else None)
+        config.api_key, config.custom_base_url = self._connection_settings()
+        config.model_name = self.model_name_var.get().strip()
         config.chunk_duration = int(self.chunk_duration_var.get()); config.temp_dir = os.path.normpath(self.temp_dir_var.get())
         output_dir = self.output_dir_var.get().strip()
         config.output_dir = os.path.normpath(output_dir) if output_dir else None
@@ -1974,19 +1988,103 @@ class TranscriptionApp:
         for source, error in failures:
             self.log(f"[字幕轉換失敗] {source}: {error}")
 
+    # ADR: docs/adr/0001-preference-sets-per-provider.md（只採用目前服務來源的模型清單）
+    @staticmethod
+    def _validate_connection(api_key, base_url):
+        api_key = api_key.strip()
+        if not api_key:
+            return _PreflightIssue("api_key", "缺少 API Key", "請輸入 API Key。")
+        key_pattern = r"[A-Za-z0-9_-]{8,}" if base_url is None else r"[!-~]{8,}"
+        if not re.fullmatch(key_pattern, api_key):
+            return _PreflightIssue("api_key", "API Key 格式錯誤", "請確認金鑰完整且沒有空白。")
+        if base_url is not None and not base_url.strip():
+            return _PreflightIssue("base_url", "缺少 Base URL", "請填寫自訂端點的 Base URL。")
+        return None
+
+    @staticmethod
+    def _validate_preflight(*, kind, is_running, source_available, api_key, base_url,
+                            model_name, available_models, language):
+        """以本機輸入判定第一個啟動阻擋原因。無錯誤時回傳 None。"""
+        if is_running:
+            return _PreflightIssue("running", "執行中", "已有任務在執行，請等待任務完成。")
+        if kind != "merge":
+            issue = TranscriptionApp._validate_connection(api_key, base_url)
+            if issue:
+                return issue
+            if kind != "summary" and not language.strip():
+                return _PreflightIssue("language", "缺少目標語言", "請選擇或輸入目標語言。")
+            if not available_models:
+                return _PreflightIssue("model_name", "尚無可用模型清單", "請按「刷新」取得清單。")
+            model_id = model_name.strip().removeprefix("models/")
+            if not any(model_id == name.removeprefix("models/") for name in available_models):
+                return _PreflightIssue("model_name", "模型不在清單內", "請從下拉清單選擇模型。")
+        if kind != "summary" and not source_available:
+            if kind == "batch":
+                return _PreflightIssue("source", "批量佇列為空", "請先加入影音檔案或資料夾。")
+            return _PreflightIssue("source", "未選擇來源", "請先選擇來源檔案。")
+        return None
+
+    def _check_task_preflight(self, kind="transcribe", *, batch_files=()):
+        connection = self._connection_settings()
+        catalogue = self._model_catalogue
+        source_available = bool(batch_files) if kind == "batch" else os.path.exists(self.full_file_path)
+        issue = self._validate_preflight(
+            kind=kind, is_running=self.is_running, source_available=source_available,
+            api_key=connection[0], base_url=connection[1], model_name=self.model_name_var.get(),
+            available_models=catalogue[1] if catalogue and catalogue[0] == connection else None,
+            language=self.language_var.get(),
+        )
+        if issue is None:
+            self._clear_preflight_issue()
+            return True
+        self._cancel_model_fetch()
+        self._show_preflight_issue(issue)
+        return False
+
+    def _clear_preflight_issue(self, field=None):
+        if self._preflight_feedback is None:
+            return
+        active_field, outline = self._preflight_feedback
+        if field is not None and field != active_field:
+            return
+        _, label = self._preflight_anchors[active_field]
+        if active_field == "language":
+            label.pack_forget()
+        else:
+            label.grid_remove()
+        outline.destroy()
+        self._preflight_feedback = None
+
+    def _show_preflight_issue(self, issue):
+        self._clear_preflight_issue()
+        if issue.field not in self._preflight_anchors:
+            messagebox.showinfo(issue.reason, issue.action)
+            return
+        widget, label = self._preflight_anchors[issue.field]
+        label.configure(text=f"{issue.reason}。{issue.action}")
+        if issue.field == "language":
+            self._prompt_notebook.select(self._advanced_settings_tab)
+            label.pack(side=tk.LEFT, after=widget, padx=5)
+        else:
+            label.grid()
+
+        # 原生 ttk 佈景可能忽略邊框顏色，以輸入框下方的色塊呈現紅框。
+        outline = tk.Frame(widget.master, background="#b00020")
+        outline.place(in_=widget, x=-2, y=-2, relwidth=1, relheight=1, width=4, height=4)
+        outline.lower(widget)
+        self._preflight_feedback = issue.field, outline
+        self.master.update_idletasks()
+        canvas = self._main_canvas
+        visible_top = canvas.canvasy(0)
+        top = min(w.winfo_rooty() for w in (widget, label)) - canvas.winfo_rooty()
+        bottom = max(w.winfo_rooty() + w.winfo_height() for w in (widget, label)) - canvas.winfo_rooty()
+        if top < 2 or bottom > canvas.winfo_height() - 2:
+            canvas.yview_moveto((visible_top + top - 8) / canvas.bbox("all")[3])
+        widget.focus_set()
+
     def _start_batch_transcription(self):
-        if self.is_running:
-            messagebox.showinfo("執行中", "已有任務在執行。")
-            return
         files = self.batch_model.paths()
-        if not files:
-            messagebox.showinfo("批量佇列為空", "請先加入影音檔或資料夾。")
-            return
-        if not self.language_var.get().strip():
-            messagebox.showinfo("缺少資訊", "請填寫要翻譯成的語言！")
-            return
-        if self.use_custom_endpoint_var.get() and not self.custom_base_url_var.get().strip():
-            messagebox.showerror("配置錯誤", "已勾選「使用自訂端點」，但 Base URL 為空。")
+        if not self._check_task_preflight("batch", batch_files=files):
             return
         formats = self._selected_export_formats()
         strategy = self.batch_resume_var.get()
@@ -2299,6 +2397,8 @@ class TranscriptionApp:
             messagebox.showerror("時間格式錯誤", str(e))
 
     def _start_selected_segment_partial_transcription(self):
+        if not self._check_task_preflight():
+            return
         selected = self.segment_tree.selection()
         if not selected:
             messagebox.showinfo("未選擇區段", "請先在區段清單選擇一個區段。")
@@ -2307,15 +2407,6 @@ class TranscriptionApp:
             messagebox.showinfo("只能選一段", "單段補跑一次只能選擇一個區段。")
             return
         start_time, end_time, _label = self.segment_tree.item(selected[0], "values")
-        if self.is_running:
-            messagebox.showinfo("執行中", "已有任務在執行。")
-            return
-        if self.use_custom_endpoint_var.get() and not self.custom_base_url_var.get().strip():
-            messagebox.showerror("配置錯誤", "已勾選「使用自訂端點」，但 Base URL 為空。")
-            return
-        if not self.full_file_path or not os.path.exists(self.full_file_path):
-            messagebox.showinfo("未選擇檔案", "請先選擇來源檔案！")
-            return
         ok, msg = self._validate_time_range_strings(start_time, end_time)
         if not ok:
             messagebox.showerror("時間錯誤", msg)
@@ -2355,11 +2446,8 @@ class TranscriptionApp:
         return f"{h}:{m}:{s},{ms}"
 
     def _start_partial_transcription(self):
-        if self.is_running: messagebox.showinfo("執行中", "已有任務在執行。"); return
-        if self.use_custom_endpoint_var.get() and not self.custom_base_url_var.get().strip():
-            messagebox.showerror("配置錯誤", "已勾選「使用自訂端點」，但 Base URL 為空。")
+        if not self._check_task_preflight():
             return
-        if not self.full_file_path or not os.path.exists(self.full_file_path): messagebox.showinfo("未選擇檔案", "請先選擇來源檔案！"); return
         start_time, end_time = self._get_formatted_time_string('start'), self._get_formatted_time_string('end')
         try:
             start_total_ms = (int(start_time[0:2])*3600 + int(start_time[3:5])*60 + int(start_time[6:8])) * 1000 + int(start_time[9:12])
@@ -2373,17 +2461,7 @@ class TranscriptionApp:
         self._run_process(config, is_partial_task=True)
 
     def _start_multi_partial_transcription(self):
-        if self.is_running:
-            messagebox.showinfo("執行中", "已有任務在執行。")
-            return
-        if self.use_custom_endpoint_var.get() and not self.custom_base_url_var.get().strip():
-            messagebox.showerror("配置錯誤", "已勾選「使用自訂端點」，但 Base URL 為空。")
-            return
-        if not self.full_file_path or not os.path.exists(self.full_file_path):
-            messagebox.showinfo("未選擇檔案", "請先選擇來源檔案！")
-            return
-        if not self.language_var.get().strip():
-            messagebox.showinfo("缺少資訊", "請填寫要翻譯成的語言！")
+        if not self._check_task_preflight():
             return
         try:
             segments = self._get_multi_segments()
@@ -2453,14 +2531,13 @@ class TranscriptionApp:
             return "cancel"
 
     def _start_transcription(self, merge_only=False, summarize_only=False, log_file_to_summarize=None):
-        if self.app_mode_var.get() == "batch" and not summarize_only and not merge_only:
+        if merge_only and not summarize_only:
+            self._check_and_start_merge()
+            return
+        if self.app_mode_var.get() == "batch" and not summarize_only:
             self._start_batch_transcription()
             return
-        if self.is_running:
-            messagebox.showinfo("執行中", "已有任務在執行。")
-            return
-        if not merge_only and self.use_custom_endpoint_var.get() and not self.custom_base_url_var.get().strip():
-            messagebox.showerror("配置錯誤", "已勾選「使用自訂端點」，但 Base URL 為空。")
+        if not self._check_task_preflight("summary" if summarize_only else "transcribe"):
             return
         if summarize_only:
             self._set_ui_state(tk.DISABLED)
@@ -2469,13 +2546,6 @@ class TranscriptionApp:
             self.log(f"啟動 AI 報告重新生成任務: {os.path.basename(log_file_to_summarize)}")
             config = self._build_config_object(summarize_only=True, log_file=log_file_to_summarize)
             self._run_process(config, is_summary_task=True)
-            return
-
-        if not self.full_file_path or not os.path.exists(self.full_file_path):
-            messagebox.showinfo("未選擇檔案", "請先選擇影音檔案！")
-            return
-        if not self.language_var.get().strip():
-            messagebox.showinfo("缺少資訊", "請填寫要翻譯成的語言！")
             return
 
         try:
@@ -2522,11 +2592,7 @@ class TranscriptionApp:
         self._run_process(config, is_multi_task=True)
 
     def _check_and_start_merge(self):
-        if self.is_running:
-            messagebox.showinfo("執行中", "已有任務在執行。")
-            return
-        if not self.full_file_path or not os.path.exists(self.full_file_path):
-            messagebox.showinfo("未選擇檔案", "請先選擇影音檔案！")
+        if not self._check_task_preflight("merge"):
             return
         try:
             segments = self._get_multi_segments()

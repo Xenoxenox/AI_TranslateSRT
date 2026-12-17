@@ -181,6 +181,181 @@ class GuiQueueAndSettingsTests(unittest.TestCase):
 
 
 
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.process = self.enterContext(mock.patch.object(gui.multiprocessing, "Process"))
+        self.thread = self.enterContext(mock.patch.object(gui.threading, "Thread"))
+        self.list_models = self.enterContext(mock.patch.object(gui.backend_task, "list_available_models"))
+        self.info = self.enterContext(mock.patch.object(gui.messagebox, "showinfo", create=True))
+        for dialog in ("showerror", "showwarning", "askyesno"):
+            self.enterContext(mock.patch.object(gui.messagebox, dialog, create=True,
+                                                side_effect=AssertionError(f"unexpected {dialog}")))
+        self.outline = self.enterContext(mock.patch.object(gui.tk, "Frame", create=True))
+
+    def _app(self):
+        app = object.__new__(gui.TranscriptionApp)
+        app.app_mode_var = _Var("single")
+        app.full_file_path = __file__
+        app.batch_model = gui.BatchQueueModel([__file__])
+        app.is_running = False
+        app.is_closing = False
+        app.api_key_var = _Var("test-key-123")
+        app.model_name_var = _Var("gemini-2.5-pro")
+        app.use_custom_endpoint_var = _Var(False)
+        app.custom_base_url_var = _Var("")
+        app.language_var = _Var("繁體中文")
+        app._model_catalogue = (("test-key-123", None), ["models/gemini-2.5-pro"])
+        app._model_fetch_seq = 1
+        app._model_fetch_after_id = "after#1"
+        app._preflight_feedback = None
+        app._preflight_anchors = {}
+        for field in ("api_key", "model_name", "base_url", "language"):
+            widget, label = mock.Mock(), mock.Mock()
+            for element in (widget, label):
+                element.winfo_rooty.return_value = 10
+                element.winfo_height.return_value = 20
+            app._preflight_anchors[field] = (widget, label)
+        app.model_name_entry = app._preflight_anchors["model_name"][0]
+        app._prompt_notebook, app._advanced_settings_tab = mock.Mock(), mock.sentinel.advanced_tab
+        app._main_canvas = mock.Mock()
+        app._main_canvas.winfo_rooty.return_value = 0
+        app._main_canvas.winfo_height.return_value = 100
+        app.master = mock.Mock()
+        app.start_button = _Widget()
+        app.start_button.configure(state=gui.tk.NORMAL)
+        app.log, app.refresh_models_button, app.status_var = mock.Mock(), mock.Mock(), mock.Mock()
+        return app
+
+    def _assert_no_requests(self):
+        self.process.assert_not_called()
+        self.thread.assert_not_called()
+        self.list_models.assert_not_called()
+
+    def test_preflight_returns_field_reason_and_action_without_widgets(self):
+        valid = dict(kind="transcribe", is_running=False, source_available=True,
+                     api_key="test-key-123", base_url=None, model_name=" gemini-2.5-pro ",
+                     available_models=["models/gemini-2.5-pro"], language="繁體中文")
+        check = object.__new__(gui.TranscriptionApp)._validate_preflight
+        self.assertIsNone(check(**valid))
+        for overrides, field, reason, action in (
+            ({"api_key": " \t"}, "api_key", "缺少 API Key", "請輸入 API Key。"),
+            ({"api_key": "abc"}, "api_key", "API Key 格式錯誤", "請確認金鑰完整且沒有空白。"),
+            ({"api_key": "abc def ghi"}, "api_key", "API Key 格式錯誤", "請確認金鑰完整且沒有空白。"),
+            ({"base_url": " "}, "base_url", "缺少 Base URL", "請填寫自訂端點的 Base URL。"),
+            ({"model_name": "gemini-2.5-por"}, "model_name", "模型不在清單內", "請從下拉清單選擇模型。"),
+            ({"available_models": None}, "model_name", "尚無可用模型清單", "請按「刷新」取得清單。"),
+            ({"language": " \t"}, "language", "缺少目標語言", "請選擇或輸入目標語言。"),
+        ):
+            with self.subTest(field=field, reason=reason):
+                issue = check(**(valid | overrides))
+                self.assertEqual((issue.field, issue.reason, issue.action), (field, reason, action))
+        self._assert_no_requests()
+
+    def test_start_anchors_each_invalid_field_without_making_requests(self):
+        for field, changes, action in (
+            ("api_key", {"api_key_var": " "}, "請輸入 API Key。"),
+            ("model_name", {"model_name_var": "gemini-2.5-por"}, "請從下拉清單選擇模型。"),
+            ("base_url", {"use_custom_endpoint_var": True}, "請填寫自訂端點的 Base URL。"),
+            ("language", {"language_var": " "}, "請選擇或輸入目標語言。"),
+        ):
+            with self.subTest(field=field):
+                app = self._app()
+                for name, value in changes.items():
+                    getattr(app, name).set(value)
+                # 即使環境中有金鑰，GUI 留空仍須錨定到 API Key 欄位。
+                with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-environment-key"}):
+                    app._start_transcription()
+                widget, label = app._preflight_anchors[field]
+                widget.focus_set.assert_called_once()
+                self.assertIn(action, label.configure.call_args.kwargs["text"])
+                if field == "language":
+                    app._prompt_notebook.select.assert_called_once_with(app._advanced_settings_tab)
+                    label.pack.assert_called_once()
+                else:
+                    label.grid.assert_called_once()
+                self.assertEqual(self.outline.call_args.kwargs["background"], "#b00020")
+                self.assertIs(self.outline.return_value.place.call_args.kwargs["in_"], widget)
+                self.assertEqual(app.start_button.state, gui.tk.NORMAL)
+                app.master.after_cancel.assert_called_once_with("after#1")
+                self.assertFalse(app.is_running)
+                app._start_transcription()
+                self.assertEqual(widget.focus_set.call_count, 2)
+        self.info.assert_not_called()
+        self._assert_no_requests()
+
+    def test_old_catalogue_cannot_validate_a_different_service_source(self):
+        for changes in ({"api_key_var": "another-test-key"},
+                        {"use_custom_endpoint_var": True, "custom_base_url_var": "https://example.invalid"}):
+            with self.subTest(changes=changes):
+                app = self._app()
+                for name, value in changes.items():
+                    getattr(app, name).set(value)
+                # 舊請求即使比新防抖先完成，回應也不能覆蓋目前模型清單。
+                app._on_models_fetched(1, ("test-key-123", None), ["models/gemini-2.5-pro"], None, False)
+                app._start_transcription()
+                widget, label = app._preflight_anchors["model_name"]
+                widget.focus_set.assert_called_once()
+                self.assertIn("尚無可用模型清單", label.configure.call_args.kwargs["text"])
+        self.info.assert_not_called()
+        self._assert_no_requests()
+
+    def test_all_launch_paths_reject_an_active_task_before_route_specific_work(self):
+        for launch, kwargs in (
+            ("_start_transcription", {}), ("_start_batch_transcription", {}),
+            ("_start_selected_segment_partial_transcription", {}), ("_start_partial_transcription", {}),
+            ("_start_multi_partial_transcription", {}), ("_check_and_start_merge", {}),
+            ("_start_transcription", {"summarize_only": True}),
+        ):
+            with self.subTest(launch=launch, kwargs=kwargs):
+                self.info.reset_mock()
+                app = self._app()
+                app.is_running = True
+                app.api_key_var.set("")
+                getattr(app, launch)(**kwargs)
+                self.assertEqual(self.info.call_args.args[0], "執行中")
+                self.assertIn("已有任務在執行", self.info.call_args.args[1])
+                self.assertTrue(app.is_running)
+        self._assert_no_requests()
+
+    def test_batch_and_partial_launch_paths_reject_missing_credentials(self):
+        for launch in ("_start_transcription", "_start_batch_transcription",
+                       "_start_selected_segment_partial_transcription", "_start_partial_transcription",
+                       "_start_multi_partial_transcription"):
+            with self.subTest(launch=launch):
+                app = self._app()
+                app.app_mode_var.set("batch")
+                app.api_key_var.set("")
+                getattr(app, launch)()
+                app._preflight_anchors["api_key"][0].focus_set.assert_called_once()
+        self.info.assert_not_called()
+        self._assert_no_requests()
+
+    def test_merge_skips_connection_checks_and_summary_skips_source_and_language(self):
+        app = self._app()
+        app._get_multi_segments = mock.Mock(return_value=[{"start_time": "00:00:00,000", "end_time": "00:00:01,000"}])
+        app._confirm_overlap_if_any = mock.Mock(return_value=True)
+        app._set_ui_state = mock.Mock()
+        app._build_multi_config_object = mock.Mock(return_value=mock.sentinel.merge_config)
+        app._build_config_object = mock.Mock(return_value=mock.sentinel.summary_config)
+        app._run_process = mock.Mock()
+        app.api_key_var.set("")
+        app.use_custom_endpoint_var.set(True)
+        app.language_var.set("")
+        app._check_and_start_merge()
+        app._run_process.assert_called_once_with(mock.sentinel.merge_config, is_multi_task=True)
+        app._run_process.reset_mock()
+        app.is_running = False
+        app.full_file_path = ""
+        app._start_transcription(summarize_only=True, log_file_to_summarize="report.log")
+        app._preflight_anchors["api_key"][0].focus_set.assert_called_once()
+        app._run_process.assert_not_called()
+        app.api_key_var.set("test-key-123")
+        app.use_custom_endpoint_var.set(False)
+        app._start_transcription(summarize_only=True, log_file_to_summarize="report.log")
+        app._run_process.assert_called_once_with(mock.sentinel.summary_config, is_summary_task=True)
+        self.info.assert_not_called()
+
+
 class TaskSnapshotTests(unittest.TestCase):
     def test_confirming_startup_restores_last_task_instead_of_later_preferences(self):
         try:
@@ -208,6 +383,7 @@ class TaskSnapshotTests(unittest.TestCase):
                 app.temp_dir_var.set(os.path.join(tmp, "舊暫存"))
                 app.api_key_var.set("task-key")
                 app.language_var.set("日本語")
+                app._on_models_fetched(0, ("task-key", None), ["models/gemini-2.5-pro"], None, False)
                 app.chunk_duration_var.set("120")
                 app.segment_tree.insert("", "end", values=("00:00:04,000", "00:00:06,000", "選段"))
                 app._start_transcription()
