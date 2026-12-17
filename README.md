@@ -1,10 +1,22 @@
-# AI_TranslateSRT (v3.0 Fork)
+# AI_TranslateSRT（v3.3.0）
 
-基於 Google Gemini API 的圖形化影音字幕工具。它會將影片或音訊依時間區段切分，呼叫 Gemini 轉錄或翻譯，自動校正時間軸與格式為標準 SRT，最後輸出字幕與轉錄情況報告。
+以 Google Gemini API 將影片或音訊轉錄、翻譯為帶時間軸的 SRT 字幕，並可輸出 LRC/VTT。
 
-本倉庫已同步升級至上游 `v3.0` 最新版本，並完整保留本分支新增功能：
-- **上游 v3.0 新特性**：多區段轉錄清單（自由挑選轉錄時段並合併為 `_selected.srt`）、以完整時間範圍比對的 Resume 恢復機制、官方上傳自動建立短英文安全副本（`up-000001.mp3`）、`65s + 0~15s` 基礎等待隨機抖動重試、緊湊型新版介面排版。
-- **本分支保留特性**：Vertex AI 相容自訂端點與內聯音訊（`--custom_base_url`）、輸入 API Key 自動拉取上游模型清單、自訂輸出目錄與 `logs/` 日誌分離（`--output_dir`）、ASMR 場景預設與語言下拉選單、ASMR 日譯中假名泄漏守衛（U+3040–U+30FF 自動重試）、外層 Canvas 滾動與內層文字框滾輪防劫持、子程序 `os._exit` 安全退出與即時 `[STATUS]` 狀態回傳、Windows PyInstaller 單檔打包配置（`AI_TranslateSRT.spec`）。
+## v3.3.0 版本說明
+
+- **單頁轉錄主流程**：固定上下分欄，來源、API Key、模型、目標語言及開始／中止任務集中於首屏；狀態與即時日誌留在下方輸出區。
+- **來源選取**：從「選擇來源」選單加入檔案或資料夾；程式按來源清單選擇單檔或佇列執行，支援遞迴掃描。
+- **分層設定**：提示語、區段、術語、輸出格式及請求參數位於可折疊的「進階設定」；端點、目錄、閾值、設定檔匯出入與重新合併位於獨立「設定」視窗。
+- **獨立工具箱**：反查工具與離線 SRT 轉 LRC/VTT 由主選單開啟；離線轉換不需 API Key 或 FFmpeg。
+- **啟動與轉錄前檢查**：自動載入本機設定。轉錄前檢查 API Key、可用模型及自訂端點設定，並在欄位旁顯示錯誤與修正提示。
+- **預設模型**：`models/gemini-4-hydrogen`。設定檔中已有的模型選擇會保留。
+- **ASMR 場景預設退役**：原翻譯子模板不再自動套用。需要舊行為時，請將對應提示語貼回「用戶自訂系統提示語」，並保留 `Unicode U+3040-U+30FF` 字樣以啟用假名檢查。
+- **API Key 格式**：接受包含點號的 Google API Key 格式（例如 `AQ.…`）。API Key 仍明文保存在本機 `config.json`，請勿分享此檔案。
+
+推送 `v3.3.0` 標籤後，GitHub Actions 會建置 Windows 發行包。工作流程成功完成後，請在本頁下載 `Release_windows_v3.3.0.zip` 與 `.sha256` 校驗檔。
+
+
+前版功能亦保留：多區段轉錄及時間範圍 Resume、短檔名安全上傳、自訂 Vertex AI 相容端點、輸出目錄與日誌分離、RPM 限速及重試。
 
 ## 下載與快速開始（Windows）
 
@@ -45,20 +57,19 @@ python transcribe_pro_v5_branch_04_branch_79.py --file video.mp4 --ffmpeg_path f
 
 - **影音轉字幕**：支援所有 FFmpeg 可處理的影片與音訊格式。
 - **區段清單轉錄（v3.0）**：選檔後自動帶入「整部影片」，可自由增刪、修改或匯入/匯出 `.txt`/`.csv` 多區段清單（跳過片頭等待、中場休息或片尾無對白段落），亦支援「只補跑選定區段」與「僅重新合併 SRT」。
-- **場景預設與術語表**：內建「ASMR日译中」「ASMR日文转写」場景預設、目標語言下拉選單、單行字數上限，以及支援智慧批量貼上的術語/人名對照表（含性別）。
+- **提示語與術語表**：可編輯用戶自訂系統提示語、恢復內置預設、設定目標語言與單行字數，並維護含性別欄位的術語表。
 - **雙模式 API 支援**：支援官方 Google Gemini API（自動轉短英文安全副本上傳），也支援 Vertex AI 相容的自訂中轉端點（使用內聯音訊發送）。
 - **整潔輸出與日誌分離**：可指定輸出目錄（留空則輸出至來源影音檔同目錄）；執行日誌統一寫入程式目錄下的 `logs/`；`temp/` 保存分段音訊、local/absolute SRT 與 raw response 以便中斷恢復與人工檢查。
 - **速率控制與容錯重試**：支援 `workers` 併發、`rpm` 每分鐘請求限制、SRT 時間軸自動修復、假名殘留重試守衛，以及基礎等待加隨機抖動重試。
 
 ## 基本操作流程
 
-1. **選擇來源檔案**：挑選影片或音訊後，下方「區段清單」會自動加入整部影片時長。
-2. **執行參數設定**：填入 API Key（或使用環境變數 `GEMINI_API_KEY` / `GOOGLE_API_KEY`）後，程式會自動從上游拉取可用模型列表供下拉選用（亦可點「刷新」重新獲取或手動輸入，建議 `models/gemini-4-hydrogen` 或 `models/gemini-4-neon`；`gemini-4-hydrogen` 近期壅塞嚴重，付費 `gemini-4-neon` 更佳），按需設定輸出目錄、分段秒數與 RPM。
-   - 若勾選 **「使用自訂端點」**，請填入 Vertex AI 相容 Base URL（如 `https://example.com/api/vertex-ai`）。
-3. **設定轉錄與翻譯規則**：可套用場景預設，或在「進階設定」指定目標語言、單行字數與專有名詞術語表。
-   - 請勿刪除主要規則大括號 `{}` 內的佔位符（`{language}`、`{max_chars}`、`{fifth_priority}`、`{sixth_priority}`、`{seventh_priority}`、`{final_instruction}`）。
-4. **調整區段清單（選填）**：若只需轉錄特定時段，可修改或新增多個區段（支援 `00:12:30,000 --> 00:58:10,000 備註`、CSV 或 Tab 格式）。
-5. **開始與中止轉錄**：點擊「開始轉錄」，即時日誌與狀態列會同步顯示進度；若遇網路異常、選錯模型或無需等待重試倒數，可隨時點擊 **「中止任務」** 立即強制停止後端程序（已完成的小段仍保留於 `temp/`，下次可選擇「恢復任務」續跑）。修改輸出目錄等設定時會即時自動保存至 `config.json`，避免異常關閉遺失設定。
+1. **選擇來源**：從「選擇來源」選單加入檔案或資料夾；多個來源會自動排入佇列。
+2. **準備轉錄**：輸入 API Key（也可使用 `GEMINI_API_KEY` 或 `GOOGLE_API_KEY`），按「刷新」載入目前服務來源的可用模型。
+3. **選擇目標語言**：在首屏選擇字幕輸出語言。模型預設為 `models/gemini-4-hydrogen`，設定檔已保存的選擇會保留。
+4. **開始轉錄**：需要時展開「進階設定」調整提示語或區段；執行期間可查看下方日誌並中止任務。
+
+輸出格式可從主選單「字幕輸出格式」選擇。更改輸出位置的按鈕常駐於結果列。
 
 ## 輸出檔案
 
@@ -74,10 +85,10 @@ python transcribe_pro_v5_branch_04_branch_79.py --file video.mp4 --ffmpeg_path f
 
 ## 自動化發布（CI/CD）
 
-倉庫內建 GitHub Actions 工作流（`.github/workflows/release.yml`），在 `windows-latest` 自動執行前置檢查、PyInstaller 單檔打包、整合 FFmpeg 7.1、壓縮包敏感檔案審計與 SHA256 校驗：
+倉庫內建 `.github/workflows/release.yml`：推送 `v*` 標籤會執行無顯示環境測試、語法與設定檢查、PyInstaller 單檔打包、FFmpeg 整合、壓縮包敏感檔案稽核及 SHA256 校驗，成功後自動建立 GitHub Release。
 
-- **標籤自動發版**：推送 `v*` 標籤（例如 `git tag v3.0.0 && git push origin v3.0.0`）即自動建立對應 GitHub Release 並上傳 `Release_windows_<tag>.zip` 與 `.sha256`。
-- **手動觸發測試/發版**：於 GitHub Actions 頁面選擇 `Release Windows Executable` 點擊 `Run workflow`，可僅產出 Actions Artifact 供下載測試，或勾選 `publish_release` 直接發布。
+- **標籤發版**：推送標籤（例如 `git tag v3.3.0 && git push origin main v3.3.0`）。
+- **手動觸發**：在 Actions 執行 `Release Windows Executable`；可只產生測試 Artifact，或選擇發布 Release。
 
 ## 開發備註
 
