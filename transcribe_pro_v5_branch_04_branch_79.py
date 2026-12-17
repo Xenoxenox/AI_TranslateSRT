@@ -385,7 +385,7 @@ def format_timedelta_v7(td):
 # ============================================================================
 EXPORT_FORMATS = ("srt", "lrc", "vtt")
 SUPPORTED_MEDIA_EXTENSIONS = frozenset({
-    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff",
+    ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma", ".aiff", ".alac",
     ".aif", ".amr", ".caf", ".mka", ".mp4", ".mkv", ".mov", ".avi", ".webm",
     ".wmv", ".flv", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".3gp", ".rm",
     ".rmvb",

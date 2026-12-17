@@ -96,11 +96,11 @@ class GuiQueueAndSettingsTests(unittest.TestCase):
         self.assertEqual(gui.ensure_export_format_selection([]), ["srt"])
         self.assertEqual(
             gui.batch_settings_from_settings({}),
-            {"app_mode": "single", "batch_recursive": False, "batch_resume": "恢復任務"},
+            {"batch_recursive": False, "batch_resume": "恢復任務"},
         )
         self.assertEqual(
             gui.batch_settings_from_settings({"app_mode": "batch", "batch_recursive": True, "batch_resume": "重新開始"}),
-            {"app_mode": "batch", "batch_recursive": True, "batch_resume": "重新開始"},
+            {"batch_recursive": True, "batch_resume": "重新開始"},
         )
 
     def test_format_settings_round_trip_boolean_choices(self):
@@ -123,19 +123,31 @@ class GuiQueueAndSettingsTests(unittest.TestCase):
             self.assertEqual(queue.abort_pending(), 1)
             self.assertEqual([entry["state"] for entry in queue.entries], ["completed", "processing", "aborted"])
 
-    def test_media_and_srt_scans_filter_extensions_and_support_recursion(self):
+    def test_normalize_sources_filters_orders_deduplicates_and_derives_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
             nested = os.path.join(tmp, "nested")
             os.mkdir(nested)
             media = os.path.join(tmp, "clip.MP4")
+            another = os.path.join(tmp, "another.flv")
             nested_media = os.path.join(nested, "audio.wav")
             subtitle = os.path.join(nested, "caption.SRT")
             ignored = os.path.join(tmp, "notes.txt")
-            for path in (media, nested_media, subtitle, ignored):
+            for path in (media, another, nested_media, subtitle, ignored):
                 with open(path, "w", encoding="utf-8"):
                     pass
-            self.assertEqual(gui.collect_media_files([tmp]), [media])
-            self.assertEqual(gui.collect_media_files([tmp], recursive=True), [media, nested_media])
+            for entries, recursive, expected, kind in (
+                ([], False, [], "empty"),
+                ([ignored, os.path.join(tmp, "missing.wav")], False, [], "empty"),
+                ([media, media], False, [media], "single"),
+                ([media, another], False, [media, another], "batch"),
+                ([nested], False, [nested_media], "batch"),
+                ([tmp], False, [another, media], "batch"),
+                ([media, tmp, another], True, [media, another, nested_media], "batch"),
+            ):
+                with self.subTest(entries=entries, recursive=recursive):
+                    sources = gui.normalize_sources(entries, recursive=recursive)
+                    self.assertEqual(sources.paths, expected)
+                    self.assertEqual(sources.kind, kind)
             self.assertEqual(gui.collect_srt_files([tmp], recursive=True), [subtitle])
 
     def test_same_stems_are_reported_only_for_a_shared_output_directory(self):
@@ -162,24 +174,51 @@ class GuiQueueAndSettingsTests(unittest.TestCase):
             gui.TranscriptionApp._on_export_format_toggled(app, "lrc")
         self.assertTrue(app.export_format_vars["lrc"].get())
 
-    def test_mode_switch_shows_selected_source_workflow(self):
+    def test_source_pickers_share_selection_and_support_recursive_folders(self):
         app = object.__new__(gui.TranscriptionApp)
-        app.app_mode_var = _Var("batch")
-        app.single_file_row = _Widget()
+        app.batch_model = gui.BatchQueueModel()
+        app.batch_recursive_var = _Var(True)
         app.batch_frame = _Widget()
         app.merge_button = _Widget()
+        app.partial_transcribe_button = _Widget()
+        app.file_path_var = _Var("")
+        app.status_var = _Var("")
+        app.full_file_path = ""
         app.is_running = False
-        app._refresh_batch_view = lambda: None
-        gui.TranscriptionApp._on_mode_changed(app)
-        self.assertFalse(app.single_file_row.packed)
-        self.assertTrue(app.batch_frame.packed)
-        self.assertEqual(app.merge_button.state, gui.tk.DISABLED)
-
-        app.app_mode_var.set("single")
-        gui.TranscriptionApp._on_mode_changed(app)
-        self.assertTrue(app.single_file_row.packed)
-        self.assertFalse(app.batch_frame.packed)
-        self.assertEqual(app.merge_button.state, gui.tk.NORMAL)
+        app.segment_tree = mock.Mock()
+        app.segment_tree.get_children.return_value = ()
+        app._refresh_batch_view = mock.Mock()
+        app._set_default_full_segment_from_file = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            media = os.path.join(tmp, "影音.flv")
+            folder = os.path.join(tmp, "folder")
+            nested = os.path.join(folder, "nested")
+            os.makedirs(nested)
+            nested_media = os.path.join(nested, "音訊.alac")
+            for path in (media, nested_media):
+                with open(path, "wb"):
+                    pass
+            with mock.patch.object(gui.filedialog, "askopenfilenames", return_value=(media,), create=True) as picker:
+                app._select_source_files()
+            self.assertEqual(app.full_file_path, media)
+            self.assertEqual(app.merge_button.state, gui.tk.NORMAL)
+            patterns = picker.call_args.kwargs["filetypes"][0][1]
+            self.assertEqual({pattern[1:].lower() for pattern in patterns}, gui.backend_task.SUPPORTED_MEDIA_EXTENSIONS)
+            with mock.patch.object(gui.filedialog, "askdirectory", return_value=folder, create=True):
+                app._select_source_folder()
+            self.assertEqual(app.batch_model.paths(), [media, nested_media])
+            self.assertEqual(gui.backend_task.collect_batch_input_files(app.batch_model.paths()), [media, nested_media])
+            self.assertEqual(app.full_file_path, "")
+            self.assertTrue(app.batch_frame.packed)
+            self.assertEqual(app.merge_button.state, gui.tk.DISABLED)
+            app.batch_tree = mock.Mock()
+            app.batch_tree.selection.return_value = ("1",)
+            app._batch_remove_selected()
+            self.assertEqual(app.full_file_path, media)
+            self.assertEqual(app.merge_button.state, gui.tk.NORMAL)
+            app._batch_clear()
+            self.assertFalse(app.batch_frame.packed)
+            self.assertEqual(app.batch_model.paths(), [])
 
 
 
@@ -196,7 +235,7 @@ class PreflightTests(unittest.TestCase):
 
     def _app(self):
         app = object.__new__(gui.TranscriptionApp)
-        app.app_mode_var = _Var("single")
+        app.batch_resume_var = _Var("恢復任務")
         app.full_file_path = __file__
         app.batch_model = gui.BatchQueueModel([__file__])
         app.is_running = False
@@ -338,17 +377,19 @@ class PreflightTests(unittest.TestCase):
         self._assert_no_requests()
 
     def test_all_launch_paths_reject_an_active_task_before_route_specific_work(self):
-        for launch, kwargs in (
-            ("_start_transcription", {}), ("_start_batch_transcription", {}),
-            ("_start_selected_segment_partial_transcription", {}), ("_start_partial_transcription", {}),
-            ("_start_multi_partial_transcription", {}), ("_check_and_start_merge", {}),
-            ("_start_transcription", {"summarize_only": True}),
+        for launch, kwargs, batch in (
+            ("_start_transcription", {}, False), ("_start_transcription", {}, True),
+            ("_start_selected_segment_partial_transcription", {}, False),
+            ("_start_partial_transcription", {}, False), ("_start_multi_partial_transcription", {}, False),
+            ("_check_and_start_merge", {}, False), ("_start_transcription", {"summarize_only": True}, False),
         ):
-            with self.subTest(launch=launch, kwargs=kwargs):
+            with self.subTest(launch=launch, kwargs=kwargs, batch=batch):
                 self.info.reset_mock()
                 app = self._app()
                 app.is_running = True
                 app.api_key_var.set("")
+                if batch:
+                    app.batch_model.add_paths(["another.wav"])
                 getattr(app, launch)(**kwargs)
                 self.assertEqual(self.info.call_args.args[0], "執行中")
                 self.assertIn("已有任務在執行", self.info.call_args.args[1])
@@ -356,16 +397,64 @@ class PreflightTests(unittest.TestCase):
         self._assert_no_requests()
 
     def test_batch_and_partial_launch_paths_reject_missing_credentials(self):
-        for launch in ("_start_transcription", "_start_batch_transcription",
-                       "_start_selected_segment_partial_transcription", "_start_partial_transcription",
+        for launch in ("_start_transcription", "_start_selected_segment_partial_transcription", "_start_partial_transcription",
                        "_start_multi_partial_transcription"):
             with self.subTest(launch=launch):
                 app = self._app()
-                app.app_mode_var.set("batch")
+                if launch == "_start_transcription":
+                    app.batch_model.add_paths(["another.wav"])
                 app.api_key_var.set("")
                 getattr(app, launch)()
                 app._preflight_anchors["api_key"][0].focus_set.assert_called_once()
         self.info.assert_not_called()
+        self._assert_no_requests()
+
+    def test_start_uses_normalized_sources_for_the_single_and_batch_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            direct = os.path.join(tmp, "direct.flv")
+            directory = os.path.join(tmp, "folder")
+            os.mkdir(directory)
+            queued = os.path.join(directory, "queued.wav")
+            for path in (direct, queued):
+                with open(path, "wb"):
+                    pass
+            for raw, expected, queued_task in (
+                ([direct], [direct], False), ([direct, queued], [direct, queued], True),
+                ([directory], [queued], True), ([direct, directory, queued], [direct, queued], True),
+            ):
+                with self.subTest(raw=raw):
+                    app = self._app()
+                    app.batch_model.clear()
+                    app.output_dir_var = _Var("")
+                    app.batch_recursive_var = _Var(False)
+                    app.batch_frame = _Widget()
+                    app.merge_button = _Widget()
+                    app.partial_transcribe_button = _Widget()
+                    app.file_path_var = _Var("")
+                    app.segment_tree = mock.Mock()
+                    app.segment_tree.get_children.return_value = ()
+                    app._set_default_full_segment_from_file = mock.Mock()
+                    app._refresh_batch_view = mock.Mock()
+                    app._get_multi_segments = mock.Mock(return_value=[mock.sentinel.segment])
+                    app._confirm_overlap_if_any = mock.Mock(return_value=True)
+                    app._check_for_segment_resume = mock.Mock(return_value="new_task")
+                    app._set_ui_state = mock.Mock()
+                    app._selected_export_formats = mock.Mock(return_value=["srt"])
+                    app._build_config_object = mock.Mock(return_value=types.SimpleNamespace())
+                    app._build_multi_config_object = mock.Mock(side_effect=lambda *_, **__: types.SimpleNamespace(
+                        input_file=app.full_file_path))
+                    app._run_process = mock.Mock()
+                    app._add_sources(raw)
+                    with mock.patch.object(gui.messagebox, "askyesno", return_value=True):
+                        app._start_transcription()
+                    self.assertEqual(app._run_process.call_count, 1)
+                    call = app._run_process.call_args
+                    if queued_task:
+                        self.assertEqual(call.kwargs, {"is_batch_task": True})
+                        self.assertEqual(call.args[0].input_files, expected)
+                    else:
+                        self.assertEqual(call.kwargs, {"is_multi_task": True})
+                        self.assertEqual(call.args[0].input_file, expected[0])
         self._assert_no_requests()
 
     def test_merge_skips_connection_checks_and_summary_skips_source_and_language(self):
@@ -420,6 +509,11 @@ class PromptSettingsTests(unittest.TestCase):
         app.segment_tree = mock.Mock()
         app.segment_tree.get_children.return_value = ()
         app.batch_model = gui.BatchQueueModel()
+        app.batch_frame = _Widget()
+        app.merge_button = _Widget()
+        app.partial_transcribe_button = _Widget()
+        app._refresh_batch_view = mock.Mock()
+        app.is_running = False
         app.status_var = _Var("")
         app._set_ui_state = mock.Mock()
         app._schedule_auto_fetch_models = mock.Mock()
@@ -575,7 +669,7 @@ class PromptSettingsTests(unittest.TestCase):
                 restored = self._app()
                 restored._load_settings_on_startup()
             self.assertEqual(restored.batch_model.paths(), [media])
-            self.assertEqual(restored.app_mode_var.get(), "batch")
+            self.assertEqual(restored.batch_model.selection().kind, "batch")
             self.assertEqual(restored.batch_resume_var.get(), "恢復任務")
             confirm.assert_not_called()
 
@@ -603,7 +697,8 @@ class TaskSnapshotTests(unittest.TestCase):
                     mock.patch.object(gui.messagebox, "askyesno", side_effect=AssertionError("unexpected confirmation")):
                 app = gui.TranscriptionApp(root)
                 app.ffmpeg_path = "ffmpeg"
-                app.full_file_path = media
+                app.batch_model.add_paths([media])
+                app._refresh_source_view()
                 app.temp_dir_var.set(os.path.join(tmp, "舊暫存"))
                 app.api_key_var.set("task-key")
                 app.language_var.set("日本語")
