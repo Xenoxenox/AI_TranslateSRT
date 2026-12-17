@@ -173,6 +173,7 @@ APP_PATH = get_application_path()
 #  全域設定與常數
 # ==============================================================================
 CORE_SCRIPT_NAME = "transcribe_pro_v5_branch_04_branch_79.py"
+DEFAULT_MODEL_NAME = "models/gemini-4-hydrogen"
 CONFIG_FILE = os.path.join(APP_PATH, "config.json")
 TASK_SNAPSHOT_NAME = "last_task.json"
 TASK_SNAPSHOT_CONNECTION_FIELDS = ("api_key", "custom_base_url", "use_custom_endpoint")
@@ -869,7 +870,6 @@ class TranscriptionApp:
         source_menu = tk.Menu(self.browse_button, tearoff=False)
         source_menu.add_command(label="加入檔案…", command=self._select_source_files)
         source_menu.add_command(label="加入資料夾…", command=self._select_source_folder)
-        source_menu.add_command(label="管理來源清單…", command=self._show_source_queue)
         self.browse_button.configure(menu=source_menu)
         ttk.Label(source, textvariable=self.file_path_var, width=1).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
 
@@ -912,7 +912,6 @@ class TranscriptionApp:
         self.advanced_section.pack(fill=tk.X)
         viewport = self.advanced_section.content_frame
         canvas = tk.Canvas(viewport, height=265, highlightthickness=0)
-        self._advanced_canvas = canvas
         scroll = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -925,12 +924,6 @@ class TranscriptionApp:
         self._create_advanced_parameters(content)
         self._create_prompt_controls(content)
         self._create_segment_controls(content)
-
-    def _show_source_queue(self):
-        self.advanced_section.expand()
-        self._advanced_canvas.update_idletasks()
-        self._advanced_canvas.yview_moveto(0)
-        self.batch_recursive_check.focus_set()
 
     def _create_source_queue(self, parent):
         source_group = ttk.LabelFrame(parent, text="來源清單", padding=6)
@@ -971,7 +964,7 @@ class TranscriptionApp:
 
     def _create_parameter_vars(self):
         self.api_key_var = tk.StringVar()
-        self.model_name_var = tk.StringVar(value="models/gemini-2.5-pro")
+        self.model_name_var = tk.StringVar(value=DEFAULT_MODEL_NAME)
         self.temp_dir_var = tk.StringVar(value=os.path.join(APP_PATH, "temp"))
         self.output_dir_var = tk.StringVar()
         self.correction_threshold_var = tk.StringVar(value="6")
@@ -1014,18 +1007,6 @@ class TranscriptionApp:
         CreateToolTip(self.chunk_duration_entry, "每段音訊最多幾秒。較長的音訊會分成多段送出。")
         CreateToolTip(self.workers_entry, "同時處理多少段音訊。區段清單目前依序處理。")
         CreateToolTip(self.rpm_entry, "每分鐘可送出的請求上限。")
-
-        formats = ttk.Frame(group)
-        formats.grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        ttk.Label(formats, text="輸出格式").pack(side=tk.LEFT, padx=(0, 8))
-        for fmt in EXPORT_FORMATS:
-            var = tk.BooleanVar(value=(fmt == "srt"))
-            check = ttk.Checkbutton(formats, text=f"{fmt.upper()} (.{fmt})", variable=var,
-                                    command=lambda f=fmt: self._on_export_format_toggled(f))
-            check.pack(side=tk.LEFT, padx=(0, 10))
-            self.export_format_vars[fmt] = var
-            self._task_inputs.append(check)
-        CreateToolTip(formats, "未選 SRT 時，仍會保留暫存字幕供續傳與重新合併。")
         self._task_inputs.extend((self.max_chars_entry, self.chunk_duration_entry, self.workers_entry, self.rpm_entry))
 
     def _create_prompt_controls(self, parent):
@@ -1206,6 +1187,15 @@ class TranscriptionApp:
         self._task_inputs.append(self.conversion_browse_button)
 
         menu = tk.Menu(self.master)
+        self._export_format_menu = tk.Menu(menu, tearoff=False)
+        for fmt in EXPORT_FORMATS:
+            var = tk.BooleanVar(value=(fmt == "srt"))
+            self.export_format_vars[fmt] = var
+            self._export_format_menu.add_checkbutton(
+                label=f"{fmt.upper()} (.{fmt})", variable=var,
+                command=lambda f=fmt: self._on_export_format_toggled(f),
+            )
+        menu.add_cascade(label="字幕輸出格式", menu=self._export_format_menu)
         tools = tk.Menu(menu, tearoff=False)
         tools.add_command(label="反查工具", command=lambda: self._open_toolbox(tab_lookup, self.lookup_time_entry))
         tools.add_command(label="字幕格式轉換", command=lambda: self._open_toolbox(tab_convert, self.conversion_add_files_button))
@@ -1290,7 +1280,7 @@ class TranscriptionApp:
         result.pack(fill=tk.X)
         ttk.Label(result, text="輸出到").pack(side=tk.LEFT, padx=(0, 8))
         self.output_location_var = tk.StringVar()
-        self.result_dir_button = ttk.Button(result, text="更改輸出位置…", style="Link.TButton", command=self._select_output_dir)
+        self.result_dir_button = ttk.Button(result, text="更改輸出位置…", command=self._select_output_dir)
         self.result_dir_button.pack(side=tk.RIGHT, padx=(8, 0))
         self.output_location_entry = ttk.Entry(result, textvariable=self.output_location_var, state="readonly", width=1)
         self.output_location_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -1383,6 +1373,8 @@ class TranscriptionApp:
         idle = state == tk.NORMAL
         for widget in self._task_inputs:
             widget.state(("!disabled" if idle else "disabled",))
+        for index in range(len(EXPORT_FORMATS)):
+            self._export_format_menu.entryconfigure(index, state=state)
         self.main_rules_text.configure(state=state)
         for entry in (*self.start_time_entries.values(), *self.end_time_entries.values()):
             entry.configure(state=state)
@@ -1559,7 +1551,8 @@ class TranscriptionApp:
         self.model_name_entry.configure(values=models)
         current = self.model_name_var.get().strip()
         if not current:
-            default_pick = "models/gemini-2.5-pro" if "models/gemini-2.5-pro" in models else models[0]
+            preferred = DEFAULT_MODEL_NAME.removeprefix("models/")
+            default_pick = next((name for name in models if name.removeprefix("models/") == preferred), models[0])
             self.model_name_var.set(default_pick)
         self.log(f"[模型列表] 已從上游載入 {len(models)} 個可用模型。")
         if not self.is_running:
@@ -2684,7 +2677,7 @@ class TranscriptionApp:
             with open(f, "r", encoding="utf-8") as jf: data = json.load(jf)
             self._loading_settings = True
             self.main_rules_text.unbind("<<Modified>>")
-            self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", "models/gemini-2.5-pro")); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
+            self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", DEFAULT_MODEL_NAME)); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
             self._set_export_formats(export_formats_from_settings(data))
             self.use_custom_endpoint_var.set(data.get("use_custom_endpoint", False)); self.custom_base_url_var.set(data.get("custom_base_url", ""))
             self.output_dir_var.set(data.get("output_dir", ""))
@@ -2822,7 +2815,7 @@ class TranscriptionApp:
         try:
             self._loading_settings = True
             self.main_rules_text.unbind("<<Modified>>")
-            self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", "models/gemini-2.5-pro")); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
+            self.api_key_var.set(data.get("api_key", "")); self.model_name_var.set(data.get("model_name", DEFAULT_MODEL_NAME)); self.chunk_duration_var.set(data.get("chunk_duration", "600"))
             self.use_custom_endpoint_var.set(data.get("use_custom_endpoint", False)); self.custom_base_url_var.set(data.get("custom_base_url", ""))
             self.output_dir_var.set(data.get("output_dir", ""))
             batch_settings = batch_settings_from_settings(data)

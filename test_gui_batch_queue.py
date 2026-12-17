@@ -710,7 +710,7 @@ class TaskSnapshotTests(unittest.TestCase):
                 app.temp_dir_var.set(os.path.join(tmp, "舊暫存"))
                 app.api_key_var.set("task-key")
                 app.language_var.set("日本語")
-                app._on_models_fetched(0, ("task-key", None), ["models/gemini-2.5-pro"], None, False)
+                app._on_models_fetched(0, ("task-key", None), ["models/gemini-4-hydrogen"], None, False)
                 app.chunk_duration_var.set("120")
                 app.segment_tree.insert("", "end", values=("00:00:04,000", "00:00:06,000", "選段"))
                 app._start_transcription()
