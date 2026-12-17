@@ -1,8 +1,8 @@
-# AI_TranslateSRT（v3.3.0）
+# AI_TranslateSRT（v3.3.1）
 
 以 Google Gemini API 將影片或音訊轉錄、翻譯為帶時間軸的 SRT 字幕，並可輸出 LRC/VTT。
 
-## v3.3.0 版本說明
+## v3.3.1 版本說明
 
 - **單頁轉錄主流程**：固定上下分欄，來源、API Key、模型、目標語言及開始／中止任務集中於首屏；狀態與即時日誌留在下方輸出區。
 - **來源選取**：從「選擇來源」選單加入檔案或資料夾；程式按來源清單選擇單檔或佇列執行，支援遞迴掃描。
@@ -11,9 +11,9 @@
 - **啟動與轉錄前檢查**：自動載入本機設定。轉錄前檢查 API Key、可用模型及自訂端點設定，並在欄位旁顯示錯誤與修正提示。
 - **預設模型**：`models/gemini-4-hydrogen`。設定檔中已有的模型選擇會保留。
 - **ASMR 場景預設退役**：原翻譯子模板不再自動套用。需要舊行為時，請將對應提示語貼回「用戶自訂系統提示語」，並保留 `Unicode U+3040-U+30FF` 字樣以啟用假名檢查。
-- **API Key 格式**：接受包含點號的 Google API Key 格式（例如 `AQ.…`）。API Key 仍明文保存在本機 `config.json`，請勿分享此檔案。
+- **API Key 格式與 Windows 穩定性**：接受包含點號的 Google API Key 格式（例如 `AQ.…`）；轉錄工作結束時關閉日誌檔案，避免 Windows 鎖定暫存目錄。API Key 仍明文保存在本機 `config.json`，請勿分享此檔案。
 
-推送 `v3.3.0` 標籤後，GitHub Actions 會建置 Windows 發行包。工作流程成功完成後，請在本頁下載 `Release_windows_v3.3.0.zip` 與 `.sha256` 校驗檔。
+推送 `v3.3.1` 標籤後，GitHub Actions 會建置 Windows 發行包。工作流程成功完成後，請在本頁下載 `Release_windows_v3.3.1.zip` 與 `.sha256` 校驗檔。
 
 
 前版功能亦保留：多區段轉錄及時間範圍 Resume、短檔名安全上傳、自訂 Vertex AI 相容端點、輸出目錄與日誌分離、RPM 限速及重試。
@@ -87,7 +87,7 @@ python transcribe_pro_v5_branch_04_branch_79.py --file video.mp4 --ffmpeg_path f
 
 倉庫內建 `.github/workflows/release.yml`：推送 `v*` 標籤會執行無顯示環境測試、語法與設定檢查、PyInstaller 單檔打包、FFmpeg 整合、壓縮包敏感檔案稽核及 SHA256 校驗，成功後自動建立 GitHub Release。
 
-- **標籤發版**：推送標籤（例如 `git tag v3.3.0 && git push origin main v3.3.0`）。
+- **標籤發版**：推送標籤（例如 `git tag v3.3.1 && git push origin main v3.3.1`）。
 - **手動觸發**：在 Actions 執行 `Release Windows Executable`；可只產生測試 Artifact，或選擇發布 Release。
 
 ## 開發備註
