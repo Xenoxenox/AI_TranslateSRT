@@ -39,6 +39,7 @@ except ModuleNotFoundError:
     tk.font = font
     tk.DISABLED = "disabled"
     tk.NORMAL = "normal"
+    tk.LEFT = "left"
     tk.TOP = "top"
     tk.X = "x"
     tk.BOTH = "both"
